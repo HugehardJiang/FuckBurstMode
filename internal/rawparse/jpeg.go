@@ -14,6 +14,7 @@ type jpegHeaderInfo struct {
 	tiffMeta          PhotoMeta
 	candidates        []jpegCandidate
 	hasOwnOrientation bool
+	isLossless        bool
 }
 
 func scanJPEGHeaders(r io.ReaderAt, size int64, parseFullTIFF bool) (jpegHeaderInfo, error) {
@@ -114,7 +115,7 @@ func scanJPEGHeaders(r io.ReaderAt, size int64, parseFullTIFF bool) (jpegHeaderI
 					}
 				}
 			}
-		case 0xC0, 0xC1, 0xC2, 0xC3: // SOF0..SOF3
+		case 0xC0, 0xC1, 0xC2: // SOF0..SOF2 (baseline, extended, progressive)
 			if payloadLen >= 5 && info.width == 0 {
 				var sof [5]byte
 				if _, err := r.ReadAt(sof[:], payloadOff); err == nil {
@@ -122,6 +123,8 @@ func scanJPEGHeaders(r io.ReaderAt, size int64, parseFullTIFF bool) (jpegHeaderI
 					info.width = int(binary.BigEndian.Uint16(sof[3:5]))
 				}
 			}
+		case 0xC3, 0xC7, 0xCB, 0xCF: // Lossless JPEG (RAW CFA sensor stream, not browser-renderable)
+			info.isLossless = true
 		}
 
 		offset = payloadOff + payloadLen
@@ -175,20 +178,27 @@ func tiffHasOrientation(r io.ReaderAt, baseOffset, endOffset int64) bool {
 	return false
 }
 
-func inspectEmbeddedJPEG(r io.ReaderAt, loc *PreviewLoc) {
-	if loc.Length <= 2 {
-		return
+func probeEmbeddedJPEG(r io.ReaderAt, offset, length int64) (PreviewLoc, bool) {
+	loc := PreviewLoc{Offset: offset, Length: length}
+	if length <= 2 {
+		return loc, false
 	}
-	sr := io.NewSectionReader(r, loc.Offset, loc.Length)
-	info, err := scanJPEGHeaders(sr, loc.Length, false)
+	sr := io.NewSectionReader(r, offset, length)
+	info, err := scanJPEGHeaders(sr, length, false)
 	if err != nil {
-		return
+		return loc, false
 	}
 	if info.width > 0 && info.height > 0 {
 		loc.Width = info.width
 		loc.Height = info.height
 	}
 	loc.HasOwnOrientation = info.hasOwnOrientation
+	return loc, info.isLossless
+}
+
+func inspectEmbeddedJPEG(r io.ReaderAt, loc *PreviewLoc) {
+	probed, _ := probeEmbeddedJPEG(r, loc.Offset, loc.Length)
+	*loc = probed
 }
 
 func inspectJPEG(r io.ReaderAt, fileSize int64) (PhotoMeta, error) {

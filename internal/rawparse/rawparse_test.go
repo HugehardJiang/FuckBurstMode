@@ -177,22 +177,60 @@ func (b *tiffBuilder) patchNextIFD(ifdOff uint32, numTags int, nextOff uint32) {
 }
 
 func TestFormatsAndHelpers(t *testing.T) {
-	if !IsSupportedExt(".JPG") || !IsSupportedExt(".jpeg") || !IsSupportedExt(".ARW") ||
-		!IsSupportedExt(".cr2") || !IsSupportedExt(".CR3") || !IsSupportedExt(".nef") || !IsSupportedExt(".DNG") {
-		t.Fatal("expected all supported extensions to return true")
+	supported := []string{
+		".JPG", ".jpeg", ".ARW", ".cr2", ".CR3", ".nef", ".NRW", ".DNG",
+		".raf", ".RW2", ".rwl", ".ORF", ".pef", ".3FR", ".iiq",
+	}
+	for _, ext := range supported {
+		if !IsSupportedExt(ext) {
+			t.Fatalf("expected %q to be supported", ext)
+		}
 	}
 	if IsSupportedExt(".png") || IsSupportedExt(".txt") || IsSupportedExt("") {
 		t.Fatal("unexpected true for unsupported extension")
 	}
-	if !IsRawFormat(FormatARW) || !IsRawFormat(FormatCR2) || !IsRawFormat(FormatCR3) ||
-		!IsRawFormat(FormatNEF) || !IsRawFormat(FormatDNG) {
-		t.Fatal("expected RAW formats to return true for IsRawFormat")
+	rawFormats := []Format{
+		FormatARW, FormatCR2, FormatCR3, FormatNEF, FormatNRW, FormatDNG,
+		FormatRAF, FormatRW2, FormatRWL, FormatORF, FormatPEF, Format3FR, FormatIIQ,
+	}
+	for _, f := range rawFormats {
+		if !IsRawFormat(f) {
+			t.Fatalf("expected %s to return true for IsRawFormat", f)
+		}
 	}
 	if IsRawFormat(FormatJPG) || IsRawFormat(FormatUnknown) {
 		t.Fatal("expected JPG and Unknown to return false for IsRawFormat")
 	}
-	if DetectFormat("IMG_001.CR3") != FormatCR3 || DetectFormat("a.JPEG") != FormatJPG {
-		t.Fatal("unexpected DetectFormat result")
+	if DetectFormat("IMG_001.CR3") != FormatCR3 || DetectFormat("a.JPEG") != FormatJPG ||
+		DetectFormat("DSCF0001.RAF") != FormatRAF || DetectFormat("P1000001.RW2") != FormatRW2 ||
+		DetectFormat("L1000001.RWL") != FormatRWL || DetectFormat("PA010001.ORF") != FormatORF ||
+		DetectFormat("IMGP0001.PEF") != FormatPEF || DetectFormat("B0000001.3FR") != Format3FR ||
+		DetectFormat("CF000001.IIQ") != FormatIIQ || DetectFormat("DSCN0001.NRW") != FormatNRW {
+		t.Fatal("unexpected DetectFormat extension result")
+	}
+
+	// Extensionless magic-byte detection
+	dir := t.TempDir()
+	magicCases := []struct {
+		name string
+		data []byte
+		want Format
+	}{
+		{"noext_raf", []byte("FUJIFILMCCD-RAW 0201"), FormatRAF},
+		{"noext_rw2_le", []byte{'I', 'I', 0x55, 0x00, 0x08, 0, 0, 0}, FormatRW2},
+		{"noext_rw2_be", []byte{'M', 'M', 0x00, 0x55, 0, 0, 0, 0x08}, FormatRW2},
+		{"noext_orf_iiro", []byte{'I', 'I', 'R', 'O', 0x08, 0, 0, 0}, FormatORF},
+		{"noext_orf_iirs", []byte{'I', 'I', 'R', 'S', 0x08, 0, 0, 0}, FormatORF},
+		{"noext_orf_mmor", []byte{'M', 'M', 'O', 'R', 0, 0, 0, 0x08}, FormatORF},
+	}
+	for _, tc := range magicCases {
+		p := filepath.Join(dir, tc.name)
+		if err := os.WriteFile(p, tc.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectFormat(p); got != tc.want {
+			t.Errorf("DetectFormat(%s) = %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -629,6 +667,476 @@ func TestInspectJPG_APP1_SOF0_IFD1Thumb(t *testing.T) {
 	gotThumb, err := ReadRange(path, meta.Thumb.Offset, meta.Thumb.Length)
 	if err != nil || !bytes.Equal(gotThumb, thumbJPEG) {
 		t.Errorf("JPG IFD1 thumb ReadRange mismatch: err=%v len=%d want=%d", err, len(gotThumb), len(thumbJPEG))
+	}
+}
+
+func makeJPEGWithExif(width, height int, makeStr, modelStr, lensStr, dtOrig, subSec string, orient uint16, thumbJPEG []byte) []byte {
+	tb := newTIFFBuilder(binary.LittleEndian, false)
+	var ifd1Off uint32
+	if len(thumbJPEG) > 0 {
+		thumbOff := tb.appendBlob(thumbJPEG)
+		ifd1Off = tb.writeIFD([]ifdTagSpec{
+			tb.longTag(0x0201, thumbOff),
+			tb.longTag(0x0202, uint32(len(thumbJPEG))),
+		}, 0)
+	}
+	exifTags := []ifdTagSpec{
+		tb.rationalTag(0x829A, 1, 1000),
+		tb.rationalTag(0x829D, 20, 10),
+		tb.shortTag(0x8827, 400),
+		tb.asciiTag(0x9003, dtOrig),
+		tb.rationalTag(0x920A, 23, 1),
+		tb.asciiTag(0x9291, subSec),
+	}
+	if lensStr != "" {
+		exifTags = append(exifTags, tb.asciiTag(0xA434, lensStr))
+	}
+	exifOff := tb.writeIFD(exifTags, 0)
+
+	ifd0Tags := []ifdTagSpec{
+		tb.shortTag(0x0112, orient),
+		tb.longTag(0x8769, exifOff),
+	}
+	if makeStr != "" {
+		ifd0Tags = append([]ifdTagSpec{tb.asciiTag(0x010F, makeStr)}, ifd0Tags...)
+	}
+	if modelStr != "" {
+		ifd0Tags = append([]ifdTagSpec{tb.asciiTag(0x0110, modelStr)}, ifd0Tags...)
+	}
+	ifd0Off := tb.writeIFD(ifd0Tags, ifd1Off)
+	tb.setIFD0(ifd0Off)
+
+	var jpg bytes.Buffer
+	jpg.Write([]byte{0xFF, 0xD8})
+	app1 := append([]byte("Exif\x00\x00"), tb.buf.Bytes()...)
+	jpg.Write([]byte{0xFF, 0xE1})
+	_ = binary.Write(&jpg, binary.BigEndian, uint16(len(app1)+2))
+	jpg.Write(app1)
+	jpg.Write([]byte{0xFF, 0xC0})
+	_ = binary.Write(&jpg, binary.BigEndian, uint16(11))
+	jpg.WriteByte(8)
+	_ = binary.Write(&jpg, binary.BigEndian, uint16(height))
+	_ = binary.Write(&jpg, binary.BigEndian, uint16(width))
+	jpg.Write([]byte{1, 1, 0x11, 0})
+	jpg.Write([]byte{0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00})
+	pad := make([]byte, 200*1024)
+	for i := range pad {
+		pad[i] = 0x55
+	}
+	jpg.Write(pad)
+	jpg.Write([]byte{0xFF, 0xD9})
+	return jpg.Bytes()
+}
+
+func makeLosslessSOF3JPEG(width, height int, minSize int) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0xFF, 0xD8})
+	// SOF3 (0xFF 0xC3) lossless JPEG
+	buf.Write([]byte{0xFF, 0xC3})
+	_ = binary.Write(&buf, binary.BigEndian, uint16(11))
+	buf.WriteByte(14) // bit depth
+	_ = binary.Write(&buf, binary.BigEndian, uint16(height))
+	_ = binary.Write(&buf, binary.BigEndian, uint16(width))
+	buf.Write([]byte{1, 1, 0x11, 0})
+	buf.Write([]byte{0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00})
+	if buf.Len()+2 < minSize {
+		buf.Write(make([]byte, minSize-2-buf.Len()))
+	}
+	buf.Write([]byte{0xFF, 0xD9})
+	return buf.Bytes()
+}
+
+func newCustomMagicTIFFBuilder(bo binary.ByteOrder, magic uint16) *tiffBuilder {
+	b := &tiffBuilder{bo: bo}
+	if bo == binary.LittleEndian {
+		b.buf.WriteString("II")
+	} else {
+		b.buf.WriteString("MM")
+	}
+	_ = binary.Write(&b.buf, bo, magic)
+	_ = binary.Write(&b.buf, bo, uint32(0))
+	return b
+}
+
+func TestInspectRAF_Fujifilm(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "DSCF1001.RAF")
+
+	thumbJPEG := makeMinimalJPEG(160, 120, 0, 12*1024)
+	embeddedJPEG := makeJPEGWithExif(6240, 4160, "", "", "XF23mmF1.4 R LM WR", "2026:03:01 11:22:33", "45", 6, thumbJPEG)
+
+	var hdr [0x94]byte
+	copy(hdr[0:16], "FUJIFILMCCD-RAW ")
+	copy(hdr[0x1C:0x3C], "X-T5\x00")
+	binary.BigEndian.PutUint32(hdr[0x54:0x58], uint32(len(hdr)))
+	binary.BigEndian.PutUint32(hdr[0x58:0x5C], uint32(len(embeddedJPEG)))
+
+	var raw bytes.Buffer
+	raw.Write(hdr[:])
+	raw.Write(embeddedJPEG)
+	// Trailing fake sensor bytes
+	raw.Write(make([]byte, 32*1024))
+
+	if err := os.WriteFile(path, raw.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	meta, err := Inspect(path)
+	if err != nil {
+		t.Fatalf("Inspect RAF failed: %v", err)
+	}
+	if meta.Format != FormatRAF {
+		t.Errorf("Format = %s, want RAF", meta.Format)
+	}
+	if meta.Make != "FUJIFILM" || meta.Model != "X-T5" || meta.Lens != "XF23mmF1.4 R LM WR" {
+		t.Errorf("RAF camera/lens mismatch: %+v", meta)
+	}
+	if meta.SubSecMs != 450 || meta.Orientation != 6 || meta.Width != 6240 || meta.Height != 4160 {
+		t.Errorf("RAF metadata mismatch: %+v", meta)
+	}
+	gotPreview, err := ReadRange(path, meta.Preview.Offset, meta.Preview.Length)
+	if err != nil || !bytes.Equal(gotPreview, embeddedJPEG) {
+		t.Errorf("RAF preview ReadRange mismatch: err=%v len=%d want=%d", err, len(gotPreview), len(embeddedJPEG))
+	}
+	gotThumb, err := ReadRange(path, meta.Thumb.Offset, meta.Thumb.Length)
+	if err != nil || !bytes.Equal(gotThumb, thumbJPEG) {
+		t.Errorf("RAF shifted thumb ReadRange mismatch: err=%v len=%d want=%d", err, len(gotThumb), len(thumbJPEG))
+	}
+}
+
+func TestInspectRW2_And_RWL_PanasonicLeica(t *testing.T) {
+	cases := []struct {
+		name      string
+		ext       string
+		wantFmt   Format
+		makeStr   string
+		modelStr  string
+		lensStr   string
+	}{
+		{"panasonic", "P1000123.RW2", FormatRW2, "Panasonic", "DC-S5M2", "LUMIX S 24-105mm F4"},
+		{"leica", "L1000456.RWL", FormatRWL, "LEICA", "D-LUX 8", "DC VARIO-SUMMILUX"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tc.ext)
+
+			thumbJPEG := makeMinimalJPEG(160, 120, 0, 11*1024)
+			jpgFromRaw := makeJPEGWithExif(6000, 4000, tc.makeStr, tc.modelStr, tc.lensStr, "2026:04:12 09:15:30", "32", 8, thumbJPEG)
+
+			tb := newCustomMagicTIFFBuilder(binary.LittleEndian, 0x0055)
+			jpgOff := tb.appendBlob(jpgFromRaw)
+
+			// Write IFD0 with only offset+length pointer in tag 0x002E (no ExifIFD — must merge from JpgFromRaw).
+			ifd0Tags := []ifdTagSpec{
+				tb.shortTag(0x0002, 6000),
+				tb.shortTag(0x0003, 4000),
+				tb.shortTag(0x0017, 1600),
+				{tag: 0x002E, typ: 7, cnt: uint32(len(jpgFromRaw)), data: nil},
+			}
+			// Manually write IFD0 so 0x002E points directly to jpgOff without duplicating blob.
+			ifd0Off := uint32(tb.buf.Len())
+			ifdSize := 2 + len(ifd0Tags)*12 + 4
+			rawIFD := make([]byte, ifdSize)
+			binary.LittleEndian.PutUint16(rawIFD[0:2], uint16(len(ifd0Tags)))
+			for i, tg := range ifd0Tags {
+				pos := 2 + i*12
+				binary.LittleEndian.PutUint16(rawIFD[pos:pos+2], tg.tag)
+				binary.LittleEndian.PutUint16(rawIFD[pos+2:pos+4], tg.typ)
+				binary.LittleEndian.PutUint32(rawIFD[pos+4:pos+8], tg.cnt)
+				if tg.tag == 0x002E {
+					binary.LittleEndian.PutUint32(rawIFD[pos+8:pos+12], jpgOff)
+				} else {
+					copy(rawIFD[pos+8:pos+12], tg.data)
+				}
+			}
+			tb.buf.Write(rawIFD)
+			tb.setIFD0(ifd0Off)
+
+			if err := os.WriteFile(path, tb.buf.Bytes(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			meta, err := Inspect(path)
+			if err != nil {
+				t.Fatalf("Inspect %s failed: %v", tc.ext, err)
+			}
+			if meta.Format != tc.wantFmt {
+				t.Errorf("Format = %s, want %s", meta.Format, tc.wantFmt)
+			}
+			if meta.Make != tc.makeStr || meta.Model != tc.modelStr || meta.Lens != tc.lensStr {
+				t.Errorf("camera/lens mismatch: %+v", meta)
+			}
+			if meta.SubSecMs != 320 || meta.Orientation != 8 || meta.ExposureTime != "1/1000s" {
+				t.Errorf("merged EXIF mismatch: %+v", meta)
+			}
+			gotPreview, err := ReadRange(path, meta.Preview.Offset, meta.Preview.Length)
+			if err != nil || !bytes.Equal(gotPreview, jpgFromRaw) {
+				t.Errorf("RW2/RWL preview mismatch: err=%v len=%d want=%d", err, len(gotPreview), len(jpgFromRaw))
+			}
+			gotThumb, err := ReadRange(path, meta.Thumb.Offset, meta.Thumb.Length)
+			if err != nil || !bytes.Equal(gotThumb, thumbJPEG) {
+				t.Errorf("RW2/RWL shifted thumb mismatch: err=%v len=%d want=%d", err, len(gotThumb), len(thumbJPEG))
+			}
+		})
+	}
+}
+
+func TestInspectORF_OlympusMakerNotePreview(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		magic uint16
+	}{
+		{"IIRO_12bit", 0x4F52},
+		{"IIRS_16bit", 0x5352},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "PA010001.ORF")
+
+			smallThumb := makeMinimalJPEG(160, 120, 0, 12*1024)
+			largePreview := makeMinimalJPEG(3200, 2400, 0, 280*1024)
+
+			tb := newCustomMagicTIFFBuilder(binary.LittleEndian, tc.magic)
+			thumbOff := tb.appendBlob(smallThumb)
+			previewOff := tb.appendBlob(largePreview)
+
+			// Build modern "OLYMPUS\x00II\x03\x00" MakerNote with relative offsets from makerStart.
+			var mn bytes.Buffer
+			mn.WriteString("OLYMPUS\x00II")
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(3)) // IFD header end at offset 12
+			// Root MakerNote IFD (2 entries: 0x2010 Equipment, 0x2020 CameraSettings)
+			rootStart := 12
+			equipOff := rootStart + 2 + 2*12 + 4
+			lensBytes := append([]byte("M.ZUIKO DIGITAL ED 12-40mm F2.8 PRO"), 0)
+			equipSize := 2 + 1*12 + 4
+			lensDataOff := equipOff + equipSize
+			camOff := lensDataOff + len(lensBytes)
+
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(2))
+			// 0x2010 Equipment
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(0x2010))
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(13))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(1))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(equipOff))
+			// 0x2020 CameraSettings
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(0x2020))
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(13))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(1))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(camOff))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(0)) // next IFD
+
+			// Equipment sub-IFD (1 entry: 0x0203 LensModel)
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(1))
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(0x0203))
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(2))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(len(lensBytes)))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(lensDataOff))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(0))
+			mn.Write(lensBytes)
+
+			// CameraSettings sub-IFD (3 entries: 0x0100 valid=1, 0x0101 start=previewOff (TIFF-abs fallback), 0x0102 len)
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(3))
+			// 0x0100 PreviewImageValid = 1
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(0x0100))
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(4))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(1))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(1))
+			// 0x0101 PreviewImageStart
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(0x0101))
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(4))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(1))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(previewOff))
+			// 0x0102 PreviewImageLength
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(0x0102))
+			_ = binary.Write(&mn, binary.LittleEndian, uint16(4))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(1))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(len(largePreview)))
+			_ = binary.Write(&mn, binary.LittleEndian, uint32(0))
+
+			mnBytes := mn.Bytes()
+			exifOff := tb.writeIFD([]ifdTagSpec{
+				tb.rationalTag(0x829A, 1, 2000),
+				tb.rationalTag(0x829D, 28, 10),
+				tb.shortTag(0x8827, 65535),
+				tb.longTag(0x8832, 25600), // RecommendedExposureIndex high-ISO fallback
+				tb.asciiTag(0x9003, "2026:05:10 16:00:00"),
+				tb.asciiTag(0x9291, "12"),
+				{tag: 0x927C, typ: 7, cnt: uint32(len(mnBytes)), data: mnBytes},
+			}, 0)
+			ifd1Off := tb.writeIFD([]ifdTagSpec{
+				tb.longTag(0x0201, thumbOff),
+				tb.longTag(0x0202, uint32(len(smallThumb))),
+			}, 0)
+			ifd0Off := tb.writeIFD([]ifdTagSpec{
+				tb.asciiTag(0x010F, "OM Digital Solutions"),
+				tb.asciiTag(0x0110, "OM-1MarkII"),
+				tb.shortTag(0x0112, 1),
+				tb.longTag(0x8769, exifOff),
+			}, ifd1Off)
+			tb.setIFD0(ifd0Off)
+
+			if err := os.WriteFile(path, tb.buf.Bytes(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			meta, err := Inspect(path)
+			if err != nil {
+				t.Fatalf("Inspect ORF failed: %v", err)
+			}
+			if meta.Format != FormatORF || meta.Model != "OM-1MarkII" {
+				t.Errorf("ORF format/model mismatch: %+v", meta)
+			}
+			if meta.ISO != 25600 {
+				t.Errorf("ISO = %d, want 25600 from REI fallback", meta.ISO)
+			}
+			if meta.Lens != "M.ZUIKO DIGITAL ED 12-40mm F2.8 PRO" {
+				t.Errorf("ORF lens = %q, want MakerNote Equipment lens", meta.Lens)
+			}
+			gotPreview, err := ReadRange(path, meta.Preview.Offset, meta.Preview.Length)
+			if err != nil || !bytes.Equal(gotPreview, largePreview) {
+				t.Errorf("ORF preview mismatch: err=%v len=%d want=%d", err, len(gotPreview), len(largePreview))
+			}
+			gotThumb, err := ReadRange(path, meta.Thumb.Offset, meta.Thumb.Length)
+			if err != nil || !bytes.Equal(gotThumb, smallThumb) {
+				t.Errorf("ORF thumb mismatch: err=%v len=%d want=%d", err, len(gotThumb), len(smallThumb))
+			}
+		})
+	}
+}
+
+func TestInspectPEF_BigEndian(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "IMGP0001.PEF")
+
+	previewJPEG := makeMinimalJPEG(6192, 4128, 0, 260*1024)
+	tb := newTIFFBuilder(binary.BigEndian, false)
+	previewOff := tb.appendBlob(previewJPEG)
+	exifOff := tb.writeIFD([]ifdTagSpec{
+		tb.rationalTag(0x829A, 1, 250),
+		tb.rationalTag(0x829D, 40, 10),
+		tb.shortTag(0x8827, 100),
+		tb.asciiTag(0x9003, "2026:06:01 12:00:00"),
+		tb.asciiTag(0x9291, "05"),
+	}, 0)
+	ifd0Off := tb.writeIFD([]ifdTagSpec{
+		tb.asciiTag(0x010F, "RICOH IMAGING COMPANY, LTD."),
+		tb.asciiTag(0x0110, "PENTAX K-3 Mark III"),
+		tb.longTag(0x0201, previewOff),
+		tb.longTag(0x0202, uint32(len(previewJPEG))),
+		tb.longTag(0x8769, exifOff),
+	}, 0)
+	tb.setIFD0(ifd0Off)
+
+	if err := os.WriteFile(path, tb.buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := Inspect(path)
+	if err != nil {
+		t.Fatalf("Inspect PEF failed: %v", err)
+	}
+	if meta.Format != FormatPEF || meta.Model != "PENTAX K-3 Mark III" || meta.SubSecMs != 50 {
+		t.Errorf("PEF metadata mismatch: %+v", meta)
+	}
+	got, err := ReadRange(path, meta.Preview.Offset, meta.Preview.Length)
+	if err != nil || !bytes.Equal(got, previewJPEG) {
+		t.Errorf("PEF preview mismatch: err=%v", err)
+	}
+}
+
+func TestInspect3FR_SkipsLosslessSOF3AndCFARaw(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "B0000001.3FR")
+
+	losslessSOF3 := makeLosslessSOF3JPEG(11656, 8742, 600*1024)
+	cfaStripJPEG := makeMinimalJPEG(11656, 8742, 0, 500*1024)
+	validPreview := makeMinimalJPEG(2000, 1500, 0, 150*1024)
+
+	tb := newTIFFBuilder(binary.LittleEndian, false)
+	sof3Off := tb.appendBlob(losslessSOF3)
+	cfaOff := tb.appendBlob(cfaStripJPEG)
+	prevOff := tb.appendBlob(validPreview)
+
+	// SubIFD 0: CFA raw strip (PhotometricInterpretation=32803) — must be ignored
+	subCFA := tb.writeIFD([]ifdTagSpec{
+		tb.shortTag(0x0106, 32803),
+		tb.longTag(0x0111, cfaOff),
+		tb.longTag(0x0117, uint32(len(cfaStripJPEG))),
+	}, 0)
+	// SubIFD 1: SOF3 lossless JPEG — must be ignored even though it's the largest blob
+	subSOF3 := tb.writeIFD([]ifdTagSpec{
+		tb.longTag(0x0201, sof3Off),
+		tb.longTag(0x0202, uint32(len(losslessSOF3))),
+	}, 0)
+	// SubIFD 2: Valid SOF0 preview JPEG — must be selected
+	subPreview := tb.writeIFD([]ifdTagSpec{
+		tb.longTag(0x0201, prevOff),
+		tb.longTag(0x0202, uint32(len(validPreview))),
+	}, 0)
+
+	ifd0Off := tb.writeIFD([]ifdTagSpec{
+		tb.asciiTag(0x010F, "Hasselblad"),
+		tb.asciiTag(0x0110, "X2D 100C"),
+		tb.longTag(0x014A, subCFA, subSOF3, subPreview),
+	}, 0)
+	tb.setIFD0(ifd0Off)
+
+	if err := os.WriteFile(path, tb.buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := Inspect(path)
+	if err != nil {
+		t.Fatalf("Inspect 3FR failed: %v", err)
+	}
+	if meta.Format != Format3FR || meta.Model != "X2D 100C" {
+		t.Errorf("3FR meta mismatch: %+v", meta)
+	}
+	got, err := ReadRange(path, meta.Preview.Offset, meta.Preview.Length)
+	if err != nil || !bytes.Equal(got, validPreview) {
+		t.Errorf("3FR should choose SOF0 preview (%d bytes), got %d bytes (err=%v)", len(validPreview), len(got), err)
+	}
+}
+
+func TestInspectIIQ_And_NRW(t *testing.T) {
+	cases := []struct {
+		file    string
+		wantFmt Format
+		makeStr string
+		model   string
+	}{
+		{"CF000001.IIQ", FormatIIQ, "Phase One", "IQ4 150MP"},
+		{"DSCN0001.NRW", FormatNRW, "NIKON", "COOLPIX P1100"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.file, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tc.file)
+			previewJPEG := makeMinimalJPEG(2400, 1600, 0, 180*1024)
+			tb := newTIFFBuilder(binary.LittleEndian, false)
+			prevOff := tb.appendBlob(previewJPEG)
+			ifd0Off := tb.writeIFD([]ifdTagSpec{
+				tb.asciiTag(0x010F, tc.makeStr),
+				tb.asciiTag(0x0110, tc.model),
+				tb.longTag(0x0201, prevOff),
+				tb.longTag(0x0202, uint32(len(previewJPEG))),
+			}, 0)
+			tb.setIFD0(ifd0Off)
+			if err := os.WriteFile(path, tb.buf.Bytes(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			meta, err := Inspect(path)
+			if err != nil {
+				t.Fatalf("Inspect %s failed: %v", tc.file, err)
+			}
+			if meta.Format != tc.wantFmt || meta.Model != tc.model {
+				t.Errorf("%s meta mismatch: %+v", tc.file, meta)
+			}
+			got, err := ReadRange(path, meta.Preview.Offset, meta.Preview.Length)
+			if err != nil || !bytes.Equal(got, previewJPEG) {
+				t.Errorf("%s preview mismatch: err=%v", tc.file, err)
+			}
+		})
 	}
 }
 

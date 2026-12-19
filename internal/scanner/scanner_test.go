@@ -219,3 +219,50 @@ func TestEnrichMetadata_ConcurrentAndSort(t *testing.T) {
 		t.Errorf("paired photo expected JPG fast path, got %s", enriched[1].Meta.Format)
 	}
 }
+
+func TestQuickScan_AdditionalBrandRawPairing(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, content []byte) {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	jpg := buildTestJPG("2026:01:01 10:00:00", "0", "TEST", "CAM")
+	write("DSCF0001.RAF", []byte("FUJIFILMCCD-RAW 0201"))
+	write("dscf0001.jpg", jpg)
+	write("P1000002.RW2", []byte{'I', 'I', 0x55, 0x00, 0x08, 0, 0, 0})
+	write("P1000002.JPG", jpg)
+	write("PA010003.ORF", []byte{'I', 'I', 'R', 'O', 0x08, 0, 0, 0})
+	write("PA010003.JPG", jpg)
+	write("B0000004.3FR", buildTestARW("2026:01:01 10:00:00", "0", "Hasselblad", "X2D"))
+	write("B0000004.JPG", jpg)
+
+	photos, err := QuickScan(dir)
+	if err != nil {
+		t.Fatalf("QuickScan failed: %v", err)
+	}
+	if len(photos) != 4 {
+		t.Fatalf("len(photos) = %d, want 4", len(photos))
+	}
+
+	want := map[string]rawparse.Format{
+		"DSCF0001": rawparse.FormatRAF,
+		"P1000002": rawparse.FormatRW2,
+		"PA010003": rawparse.FormatORF,
+		"B0000004": rawparse.Format3FR,
+	}
+	for _, p := range photos {
+		wantFmt, ok := want[p.BaseName]
+		if !ok {
+			t.Errorf("unexpected photo %q", p.BaseName)
+			continue
+		}
+		if !p.HasRaw || !p.HasJpg {
+			t.Errorf("%s expected HasRaw && HasJpg, got HasRaw=%v HasJpg=%v", p.BaseName, p.HasRaw, p.HasJpg)
+		}
+		if p.RawFormat != wantFmt {
+			t.Errorf("%s RawFormat = %s, want %s", p.BaseName, p.RawFormat, wantFmt)
+		}
+	}
+}

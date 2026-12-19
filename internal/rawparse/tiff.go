@@ -36,11 +36,14 @@ type tiffParser struct {
 	base     int64
 	fileSize int64
 	bo       binary.ByteOrder
+	magic    uint16
+	format   Format
 	visited  map[int64]bool
 	ifdCount int
 
 	meta       PhotoMeta
 	candidates []jpegCandidate
+	rw2Jpg     jpegCandidate
 
 	dateTimeOriginal  string
 	dateTimeDigitized string
@@ -68,9 +71,14 @@ func typeSize(typ uint16) int64 {
 
 // parseTIFF parses a TIFF/EXIF structure starting at baseOffset inside r.
 func parseTIFF(r io.ReaderAt, baseOffset, fileSize int64) (PhotoMeta, []jpegCandidate, error) {
+	meta, candidates, _, err := parseTIFFWithFormat(r, baseOffset, fileSize, FormatUnknown)
+	return meta, candidates, err
+}
+
+func parseTIFFWithFormat(r io.ReaderAt, baseOffset, fileSize int64, format Format) (PhotoMeta, []jpegCandidate, jpegCandidate, error) {
 	var hdr [8]byte
 	if _, err := r.ReadAt(hdr[:], baseOffset); err != nil {
-		return PhotoMeta{}, nil, fmt.Errorf("read TIFF header: %w", err)
+		return PhotoMeta{}, nil, jpegCandidate{}, fmt.Errorf("read TIFF header: %w", err)
 	}
 
 	var bo binary.ByteOrder
@@ -80,11 +88,14 @@ func parseTIFF(r io.ReaderAt, baseOffset, fileSize int64) (PhotoMeta, []jpegCand
 	case hdr[0] == 'M' && hdr[1] == 'M':
 		bo = binary.BigEndian
 	default:
-		return PhotoMeta{}, nil, errors.New("invalid TIFF byte order")
+		return PhotoMeta{}, nil, jpegCandidate{}, errors.New("invalid TIFF byte order")
 	}
 
-	if bo.Uint16(hdr[2:4]) != 42 {
-		return PhotoMeta{}, nil, errors.New("invalid TIFF magic number")
+	magic := bo.Uint16(hdr[2:4])
+	switch magic {
+	case 42, 0x0055, 0x4F52, 0x5352: // Standard TIFF, Panasonic/Leica RW2/RWL, Olympus 12-bit/16-bit ORF
+	default:
+		return PhotoMeta{}, nil, jpegCandidate{}, errors.New("invalid TIFF magic number")
 	}
 
 	ifd0Offset := int64(bo.Uint32(hdr[4:8]))
@@ -93,12 +104,14 @@ func parseTIFF(r io.ReaderAt, baseOffset, fileSize int64) (PhotoMeta, []jpegCand
 		base:     baseOffset,
 		fileSize: fileSize,
 		bo:       bo,
+		magic:    magic,
+		format:   format,
 		visited:  make(map[int64]bool),
 	}
 
 	p.walkIFDChain(ifd0Offset, roleMain)
 	p.finalizeTimestamps()
-	return p.meta, p.candidates, nil
+	return p.meta, p.candidates, p.rw2Jpg, nil
 }
 
 func (p *tiffParser) walkIFDChain(startOffset int64, initialRole ifdRole) {
@@ -143,12 +156,13 @@ func (p *tiffParser) parseIFD(offset int64, role ifdRole) int64 {
 	}
 
 	var (
-		jpgOffset    int64 = -1
-		jpgLength    int64
-		stripOffsets []uint64
-		stripCounts  []uint64
-		ifdWidth     int
-		ifdHeight    int
+		jpgOffset      int64 = -1
+		jpgLength      int64
+		stripOffsets   []uint64
+		stripCounts    []uint64
+		ifdWidth       int
+		ifdHeight      int
+		ifdPhotometric uint64
 	)
 
 	for i := 0; i < numEntries; i++ {
@@ -166,6 +180,58 @@ func (p *tiffParser) parseIFD(offset int64, role ifdRole) int64 {
 		case 0x0101, 0xA003: // ImageLength, PixelYDimension
 			if v, ok := p.readFirstUint(typ, cnt, valField); ok && v > 0 {
 				ifdHeight = int(v)
+			}
+		case 0x0106: // PhotometricInterpretation
+			if v, ok := p.readFirstUint(typ, cnt, valField); ok {
+				ifdPhotometric = v
+			}
+		case 0x0002: // Panasonic RW2/RWL SensorWidth / Width
+			if p.magic == 0x0055 && ifdWidth == 0 {
+				if v, ok := p.readFirstUint(typ, cnt, valField); ok && v > 0 {
+					ifdWidth = int(v)
+				}
+			}
+		case 0x0003: // Panasonic RW2/RWL SensorHeight / Height
+			if p.magic == 0x0055 && ifdHeight == 0 {
+				if v, ok := p.readFirstUint(typ, cnt, valField); ok && v > 0 {
+					ifdHeight = int(v)
+				}
+			}
+		case 0x0017: // Panasonic RW2/RWL ISO
+			if p.magic == 0x0055 && p.meta.ISO == 0 {
+				if v, ok := p.readFirstUint(typ, cnt, valField); ok && v > 0 {
+					p.meta.ISO = int(v)
+				}
+			}
+		case 0x002E: // Panasonic RW2/RWL JpgFromRaw (read offset+length only, never load multi-MB payload)
+			if p.magic == 0x0055 {
+				ts := typeSize(typ)
+				total := ts * int64(cnt)
+				if total > 4 {
+					off := p.base + int64(p.bo.Uint32(valField))
+					if off >= p.base && (p.fileSize == 0 || off+total <= p.fileSize) && hasJPEGSOI(p.r, off) {
+						cand := jpegCandidate{offset: off, length: total}
+						p.candidates = append(p.candidates, cand)
+						if cand.length > p.rw2Jpg.length {
+							p.rw2Jpg = cand
+						}
+					}
+				}
+			}
+		case 0x927C: // MakerNote (Olympus ORF preview JPEG & lens model)
+			if p.magic == 0x4F52 || p.magic == 0x5352 || p.format == FormatORF {
+				ts := typeSize(typ)
+				total := ts * int64(cnt)
+				if total > 12 {
+					makerOff := p.base + int64(p.bo.Uint32(valField))
+					p.parseOlympusMakerNote(makerOff, total)
+				}
+			}
+		case 0x8832: // RecommendedExposureIndex (high-ISO fallback)
+			if p.meta.ISO == 0 || p.meta.ISO == 65535 {
+				if v, ok := p.readFirstUint(typ, cnt, valField); ok && v > 0 {
+					p.meta.ISO = int(v)
+				}
 			}
 		case 0x010F: // Make
 			if s := p.readASCII(typ, cnt, valField); s != "" {
@@ -270,7 +336,7 @@ func (p *tiffParser) parseIFD(offset int64, role ifdRole) int64 {
 		p.addCandidateIfJPEG(jpgOffset, jpgLength)
 	}
 
-	if len(stripOffsets) > 0 && len(stripOffsets) == len(stripCounts) {
+	if ifdPhotometric != 32803 && ifdPhotometric != 34892 && len(stripOffsets) > 0 && len(stripOffsets) == len(stripCounts) {
 		startOff := p.base + int64(stripOffsets[0])
 		totalLen := int64(stripCounts[0])
 		for i := 1; i < len(stripOffsets); i++ {
@@ -483,23 +549,32 @@ func selectPreviewAndThumb(r io.ReaderAt, candidates []jpegCandidate, meta *Phot
 		return
 	}
 
-	// Deduplicate by (offset, length).
-	unique := make([]jpegCandidate, 0, len(candidates))
+	// Deduplicate by (offset, length) and probe embedded JPEGs once, filtering out lossless SOF3 RAW streams.
+	type probedCandidate struct {
+		cand jpegCandidate
+		loc  PreviewLoc
+	}
+	probed := make([]probedCandidate, 0, len(candidates))
 	seen := make(map[jpegCandidate]bool, len(candidates))
 	for _, c := range candidates {
-		if c.length > 2 && !seen[c] {
-			seen[c] = true
-			unique = append(unique, c)
+		if c.length <= 2 || seen[c] {
+			continue
 		}
+		seen[c] = true
+		loc, isLossless := probeEmbeddedJPEG(r, c.offset, c.length)
+		if isLossless {
+			continue
+		}
+		probed = append(probed, probedCandidate{cand: c, loc: loc})
 	}
-	if len(unique) == 0 {
+	if len(probed) == 0 {
 		meta.NeedsCSSRotation = meta.Orientation > 1 && !meta.Preview.HasOwnOrientation
 		return
 	}
 
-	largest := unique[0]
-	for _, c := range unique[1:] {
-		if c.length > largest.length {
+	largest := probed[0]
+	for _, c := range probed[1:] {
+		if c.cand.length > largest.cand.length {
 			largest = c
 		}
 	}
@@ -509,49 +584,62 @@ func selectPreviewAndThumb(r io.ReaderAt, candidates []jpegCandidate, meta *Phot
 		maxThumbBytes = 450 * 1024
 	)
 
-	var thumb jpegCandidate
+	var thumb probedCandidate
 	foundInRange := false
-	for _, c := range unique {
-		if len(unique) > 1 && c == largest {
+	for _, c := range probed {
+		if len(probed) > 1 && c.cand == largest.cand {
 			continue
 		}
-		if c.length >= minThumbBytes && c.length <= maxThumbBytes {
-			if !foundInRange || c.length < thumb.length {
+		if c.cand.length >= minThumbBytes && c.cand.length <= maxThumbBytes {
+			if !foundInRange || c.cand.length < thumb.cand.length {
 				thumb = c
 				foundInRange = true
 			}
 		}
 	}
 	if !foundInRange {
-		thumb = unique[0]
-		for _, c := range unique[1:] {
-			if c.length < thumb.length {
+		thumb = probed[0]
+		for _, c := range probed[1:] {
+			if c.cand.length < thumb.cand.length {
 				thumb = c
 			}
 		}
 	}
 
-	meta.Preview = PreviewLoc{Offset: largest.offset, Length: largest.length}
-	inspectEmbeddedJPEG(r, &meta.Preview)
+	meta.Preview = largest.loc
 	if meta.Width == 0 || meta.Height == 0 {
 		meta.Width = meta.Preview.Width
 		meta.Height = meta.Preview.Height
 	}
 
-	if thumb == largest {
+	if thumb.cand == largest.cand {
 		meta.Thumb = meta.Preview
 	} else {
-		meta.Thumb = PreviewLoc{Offset: thumb.offset, Length: thumb.length}
-		inspectEmbeddedJPEG(r, &meta.Thumb)
+		meta.Thumb = thumb.loc
 	}
 
 	meta.NeedsCSSRotation = meta.Orientation > 1 && !meta.Preview.HasOwnOrientation
 }
 
 func inspectTIFF(r io.ReaderAt, fileSize int64, format Format) (PhotoMeta, error) {
-	meta, candidates, err := parseTIFF(r, 0, fileSize)
+	meta, candidates, rw2Jpg, err := parseTIFFWithFormat(r, 0, fileSize, format)
 	if err != nil {
 		return PhotoMeta{}, err
+	}
+	if rw2Jpg.length > 2 &&
+		(meta.TimestampMs == 0 || meta.ExposureTime == "" || meta.Lens == "" ||
+			meta.ISO == 0 || meta.FNumber == 0 || meta.FocalLength == 0 ||
+			meta.Orientation == 0 || len(candidates) <= 1) {
+		sr := io.NewSectionReader(r, rw2Jpg.offset, rw2Jpg.length)
+		if info, err := scanJPEGHeaders(sr, rw2Jpg.length, true); err == nil {
+			mergePhotoMeta(&meta, info.tiffMeta, meta.TimestampMs == 0)
+			for _, c := range info.candidates {
+				candidates = append(candidates, jpegCandidate{
+					offset: rw2Jpg.offset + c.offset,
+					length: c.length,
+				})
+			}
+		}
 	}
 	meta.Format = format
 	selectPreviewAndThumb(r, candidates, &meta)

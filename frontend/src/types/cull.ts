@@ -1,4 +1,19 @@
-export type PhotoFormat = "UNKNOWN" | "JPG" | "ARW" | "CR2" | "CR3" | "NEF" | "DNG";
+export type PhotoFormat =
+  | "UNKNOWN"
+  | "JPG"
+  | "ARW"
+  | "CR2"
+  | "CR3"
+  | "NEF"
+  | "NRW"
+  | "DNG"
+  | "RAF"
+  | "RW2"
+  | "RWL"
+  | "ORF"
+  | "PEF"
+  | "3FR"
+  | "IIQ";
 
 export interface PreviewLoc {
   offset: number;

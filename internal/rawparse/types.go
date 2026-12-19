@@ -12,7 +12,15 @@ const (
 	FormatCR2     Format = "CR2"
 	FormatCR3     Format = "CR3"
 	FormatNEF     Format = "NEF"
+	FormatNRW     Format = "NRW"
 	FormatDNG     Format = "DNG"
+	FormatRAF     Format = "RAF"
+	FormatRW2     Format = "RW2"
+	FormatRWL     Format = "RWL"
+	FormatORF     Format = "ORF"
+	FormatPEF     Format = "PEF"
+	Format3FR     Format = "3FR"
+	FormatIIQ     Format = "IIQ"
 )
 
 // PreviewLoc locates an embedded JPEG byte slice inside a RAW or JPEG file.

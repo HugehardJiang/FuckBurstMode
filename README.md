@@ -43,12 +43,19 @@
 
 ## 格式支持
 
-| 类型 | 格式 | 说明 |
+| 品牌 / 类型 | 格式 | 说明 |
 | --- | --- | --- |
 | **Sony** | `.ARW` | TIFF LE/BE 内嵌预览偏移 + EXIF 毫秒时间 |
 | **Canon** | `.CR2` / `.CR3` | CR2 StripOffsets + CR3 纯 Go ISOBMFF (`CMT1`/`CMT2`/`PRVW`/`mdat`) |
-| **Nikon** | `.NEF` | TIFF/SubIFDs 内嵌预览 + EXIF 毫秒时间 |
-| **通用 RAW / 图片** | `.DNG` / `.JPG` / `.JPEG` | 原生直通 + 自动配对捆绑 |
+| **Nikon** | `.NEF` / `.NRW` | TIFF/SubIFDs 内嵌预览（含 Coolpix P950/P1000/P1100 `.NRW`） |
+| **Fujifilm** | `.RAF` | `FUJIFILMCCD-RAW ` 原生容器偏移直抽 + 嵌入 JPEG EXIF / 缩略图解析 |
+| **Panasonic Lumix** | `.RW2` | TIFF 变体 (`0x0055`) + `JpgFromRaw` (`0x002E`) 偏移直抽与 EXIF 合并 |
+| **OM System / Olympus** | `.ORF` | TIFF 变体 (`0x4F52`/`0x5352`) + MakerNote `0x2020` 全尺寸预览与镜头信息 |
+| **Pentax** | `.PEF` | 标准 TIFF LE/BE 内嵌预览 + EXIF 毫秒时间 |
+| **Hasselblad** | `.3FR` | 标准 TIFF/EP 内嵌预览（自动跳过 CFA / SOF3 无损传感器流） |
+| **Leica** | `.DNG` / `.RWL` | M/Q/SL 原生 `.DNG` + 便携机 `.RWL`（Panasonic 兼容规范） |
+| **Phase One** | `.IIQ` | 标准 TIFF 内嵌预览（自动跳过 CFA / SOF3 无损传感器流） |
+| **通用 RAW / 图片** | `.DNG` / `.JPG` / `.JPEG` | Ricoh GR / Sigma fp / DJI / Apple ProRAW 原生直通 + 自动配对捆绑 |
 
 ---
 
