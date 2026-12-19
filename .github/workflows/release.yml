@@ -82,9 +82,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           VER="${{ github.ref_name }}"
-          mkdir -p dist-release/pkg
-          cp build/bin/FuckBurstMode README.md LICENSE dist-release/pkg/
-          tar -czf "dist-release/FuckBurstMode-${VER}-linux-amd64.tar.gz" -C dist-release/pkg .
+          STAGE_DIR="$(mktemp -d)"
+          mkdir -p dist-release
+          cp build/bin/FuckBurstMode README.md LICENSE "$STAGE_DIR/"
+          tar -czf "dist-release/FuckBurstMode-${VER}-linux-amd64.tar.gz" -C "$STAGE_DIR" .
+          rm -rf "$STAGE_DIR"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -105,7 +107,11 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum * > SHA256SUMS.txt
+        run: |
+          ls -la
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%P\n' | sort | xargs sha256sum > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
