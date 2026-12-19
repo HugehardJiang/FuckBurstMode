@@ -33,24 +33,23 @@ func Cluster(photos []scanner.LogicalPhoto, thresholdMs int64) []BurstGroup {
 		thresholdMs = DefaultThresholdMs
 	}
 
-	sorted := make([]scanner.LogicalPhoto, len(photos))
-	copy(sorted, photos)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		ti := sorted[i].EffectiveTimestampMs()
-		tj := sorted[j].EffectiveTimestampMs()
-		if ti != tj {
-			return ti < tj
-		}
-		li := strings.ToLower(sorted[i].BaseName)
-		lj := strings.ToLower(sorted[j].BaseName)
-		if li != lj {
-			return li < lj
-		}
-		return sorted[i].BaseName < sorted[j].BaseName
-	})
+	// O(N) fast-path: when photos are already ordered by (EffectiveTimestampMs, BaseName),
+	// cluster directly in place to avoid copying and sorting 1,000,000 LogicalPhoto structs.
+	sorted := photos
+	if !isSortedByTimestampAndName(photos) {
+		sorted = make([]scanner.LogicalPhoto, len(photos))
+		copy(sorted, photos)
+		sort.SliceStable(sorted, func(i, j int) bool {
+			return photoLess(sorted[i], sorted[j])
+		})
+	}
 
-	groups := make([]BurstGroup, 0, len(sorted))
-	lastByCam := make(map[string]int)
+	estGroups := len(sorted)/4 + 1
+	if estGroups > 256_000 {
+		estGroups = 256_000
+	}
+	groups := make([]BurstGroup, 0, estGroups)
+	lastByCam := make(map[string]int, 8)
 	lastIdx := -1
 
 	for _, p := range sorted {
@@ -104,6 +103,29 @@ func Cluster(photos []scanner.LogicalPhoto, thresholdMs int64) []BurstGroup {
 	}
 
 	return groups
+}
+
+func isSortedByTimestampAndName(photos []scanner.LogicalPhoto) bool {
+	for i := 1; i < len(photos); i++ {
+		if photoLess(photos[i], photos[i-1]) {
+			return false
+		}
+	}
+	return true
+}
+
+func photoLess(a, b scanner.LogicalPhoto) bool {
+	ta := a.EffectiveTimestampMs()
+	tb := b.EffectiveTimestampMs()
+	if ta != tb {
+		return ta < tb
+	}
+	la := strings.ToLower(a.BaseName)
+	lb := strings.ToLower(b.BaseName)
+	if la != lb {
+		return la < lb
+	}
+	return a.BaseName < b.BaseName
 }
 
 func buildCameraKey(meta rawparse.PhotoMeta) string {

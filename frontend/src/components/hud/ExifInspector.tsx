@@ -1,13 +1,15 @@
 import { Aperture, Camera, CheckCheck, Clock, FileImage, HardDrive, Star, Trash2 } from "lucide-react";
+import { memo } from "react";
 import { HoldButton } from "@/components/bui/hold-button";
 import { formatBytes, formatDateTimeFull, getBundleLabel } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import type { BurstGroup, LogicalPhoto, Mark, PhotoState } from "@/types/cull";
+import type { LogicalPhoto, Mark, PhotoState } from "@/types/cull";
 
 interface ExifInspectorProps {
   photo: LogicalPhoto | undefined;
   state: PhotoState;
-  activeBurst?: BurstGroup;
+  burstId: string;
+  burstCount: number;
   burstPicksCount: number;
   onSetMark: (photoId: string, mark: Mark) => void;
   onSetRating: (photoId: string, rating: number) => void;
@@ -15,10 +17,11 @@ interface ExifInspectorProps {
   onRejectBurst: (burstId: string) => void;
 }
 
-export function ExifInspector({
+export const ExifInspector = memo(function ExifInspector({
   photo,
   state,
-  activeBurst,
+  burstId,
+  burstCount,
   burstPicksCount,
   onSetMark,
   onSetRating,
@@ -53,7 +56,7 @@ export function ExifInspector({
       </div>
 
       {/* Star Rating & Triage */}
-      <div className="border-b border-white/[0.08] py-3 space-y-2.5">
+      <div className="space-y-2.5 border-b border-white/[0.08] py-3">
         <div className="flex items-center justify-between">
           <span className="text-[11px] text-neutral-400">星级评分 (1-5 / 0)</span>
           <div className="flex items-center gap-1">
@@ -119,7 +122,7 @@ export function ExifInspector({
       </div>
 
       {/* Shooting Specs */}
-      <div className="border-b border-white/[0.08] py-3 space-y-2">
+      <div className="space-y-2 border-b border-white/[0.08] py-3">
         <div className="flex items-center gap-1.5 text-[11px] font-medium text-neutral-400">
           <Aperture className="size-3.5" />
           <span>拍摄参数</span>
@@ -169,7 +172,7 @@ export function ExifInspector({
       </div>
 
       {/* Bundled Files */}
-      <div className="border-b border-white/[0.08] py-3 space-y-1.5">
+      <div className="space-y-1.5 border-b border-white/[0.08] py-3">
         <div className="flex items-center gap-1.5 text-[11px] font-medium text-neutral-400">
           <HardDrive className="size-3.5" />
           <span>捆绑文件 ({formatBytes(totalBytes)})</span>
@@ -189,14 +192,14 @@ export function ExifInspector({
       </div>
 
       {/* Burst Actions */}
-      {activeBurst && (
-        <div className="pt-3 space-y-2">
+      {burstId && (
+        <div className="space-y-2 pt-3">
           <div className="text-[11px] font-medium text-neutral-400">
-            连拍组批处理 ({activeBurst.photoIds.length} 帧 · 已选 {burstPicksCount})
+            连拍组批处理 ({burstCount} 帧 · 已选 {burstPicksCount})
           </div>
           <button
             type="button"
-            onClick={() => onKeepPicksRejectRest(activeBurst.id)}
+            onClick={() => onKeepPicksRejectRest(burstId)}
             className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 py-2 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/25"
           >
             <CheckCheck className="size-3.5" />
@@ -208,8 +211,8 @@ export function ExifInspector({
             icon={Trash2IconProxy}
             holdDuration={650}
             completeLabel="已淘汰整组"
-            onHoldComplete={() => onRejectBurst(activeBurst.id)}
-            className="w-full h-9 text-xs"
+            onHoldComplete={() => onRejectBurst(burstId)}
+            className="h-9 w-full text-xs"
           >
             长按整组淘汰 (Shift+Q)
           </HoldButton>
@@ -217,6 +220,6 @@ export function ExifInspector({
       )}
     </aside>
   );
-}
+});
 
 const Trash2IconProxy = Trash2;

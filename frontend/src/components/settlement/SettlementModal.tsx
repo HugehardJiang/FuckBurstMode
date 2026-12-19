@@ -34,19 +34,35 @@ interface SettlementModalProps {
 }
 
 const MODE_TABS: SmoothTabItem[] = [
-  { id: "copy_picks", title: "仅提取入选 (最安全)", icon: Copy },
-  { id: "move_split", title: "原地安全分流", icon: FolderInput },
-  { id: "write_xmp", title: "写 XMP 侧车", icon: FileCode2 },
+  { id: "copy_picks", title: "复制精选出来", icon: Copy },
+  { id: "move_split", title: "原文件夹分类", icon: FolderInput },
+  { id: "write_xmp", title: "同步到 Lightroom", icon: FileCode2 },
 ];
 
 const BUNDLE_OPTIONS: { id: BundleMode; label: string; desc: string }[] = [
-  { id: "both", label: "RAW+JPG 捆绑", desc: "同目录一起输出" },
-  { id: "split_subdirs", label: "分目录输出", desc: "自动拆分 RAW/ 与 JPG/" },
-  { id: "raw_only", label: "仅导出 RAW", desc: "只带走原始 RAW 文件" },
-  { id: "jpg_only", label: "仅导出 JPG", desc: "活动快传先交 JPG" },
+  { id: "both", label: "RAW + JPG 一起带走", desc: "同名原图和直出图一起复制" },
+  { id: "split_subdirs", label: "RAW 和 JPG 分开放", desc: "自动建 RAW/ 与 JPG/ 两个文件夹" },
+  { id: "raw_only", label: "只要 RAW 原图", desc: "只复制原始 RAW，用于精修" },
+  { id: "jpg_only", label: "只要 JPG 直出图", desc: "只复制 JPG，适合活动快传交片" },
 ];
 
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
+
+const WARNING_MAP: Record<string, string> = {
+  "Target directory is not specified.": "尚未选择导出目标文件夹，请先在上方点击「选择文件夹」。",
+  "No photos are marked as picked.": "当前尚未标记任何「入选」照片。",
+  "Target directory matches source directory; colliding filenames will be suffixed.":
+    "目标文件夹与源目录相同，重名文件将自动添加后缀防覆盖。",
+  "No matching photos to move under current scope.": "当前分流策略下没有需要移动的照片。",
+  "No marked or rated photos to write XMP sidecars for.": "当前没有已标记或已评分的照片需要写入 XMP。",
+};
+
+function localizeWarning(msg: string): string {
+  if (WARNING_MAP[msg]) return WARNING_MAP[msg];
+  const m = msg.match(/^(\d+) selected photo\(s\) lack files matching bundle mode/);
+  if (m) return `有 ${m[1]} 张入选照片缺少当前捆绑策略对应的文件格式，导出时将自动跳过。`;
+  return msg;
+}
 
 export function SettlementModal({
   open,
@@ -140,10 +156,10 @@ export function SettlementModal({
                     <div className="flex items-center justify-between border-b border-white/[0.1] px-5 py-4">
                       <div>
                         <DialogPrimitive.Title className="text-base font-semibold text-white">
-                          选片安全结算
+                          完成选片 · 导出结果
                         </DialogPrimitive.Title>
                         <DialogPrimitive.Description className="mt-0.5 text-xs text-neutral-400">
-                          源目录：{folderPath}
+                          当前文件夹：{folderPath}
                         </DialogPrimitive.Description>
                       </div>
                       <DialogPrimitive.Close asChild>
@@ -166,7 +182,7 @@ export function SettlementModal({
                           setResult(null);
                           setErrorMsg("");
                         }}
-                        label="结算模式"
+                        label="导出方式"
                         tabListClassName="w-full justify-between border-white/[0.1] bg-white/[0.04]"
                         tabClassName="flex-1 justify-center"
                       />
@@ -174,11 +190,14 @@ export function SettlementModal({
                       {/* Mode-specific controls */}
                       {mode === "copy_picks" && (
                         <div className="space-y-3 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5">
+                          <p className="text-[11px] leading-relaxed text-neutral-400">
+                            只把挑好的照片复制到新文件夹，原文件夹与存储卡完全不动，最安全省心。
+                          </p>
                           <div className="flex items-center justify-between gap-2">
                             <div className="min-w-0 flex-1">
-                              <div className="text-xs font-medium text-neutral-200">导出目标目录</div>
+                              <div className="text-xs font-medium text-neutral-200">保存到哪个文件夹</div>
                               <div className="mt-0.5 truncate text-[11px] text-neutral-400">
-                                {targetDir || "尚未选择（源文件夹完全只读不改动）"}
+                                {targetDir || "尚未选择（点击右侧按钮指定）"}
                               </div>
                             </div>
                             <Button
@@ -192,7 +211,7 @@ export function SettlementModal({
                           </div>
 
                           <div>
-                            <div className="mb-1.5 text-xs font-medium text-neutral-300">RAW + JPG 捆绑策略</div>
+                            <div className="mb-1.5 text-xs font-medium text-neutral-300">怎么带走 RAW 和 JPG</div>
                             <div className="grid grid-cols-2 gap-1.5">
                               {BUNDLE_OPTIONS.map((opt) => (
                                 <button
@@ -220,14 +239,17 @@ export function SettlementModal({
                               onChange={(e) => setIncludeUnmarked(e.target.checked)}
                               className="size-3.5 rounded accent-emerald-500"
                             />
-                            <span>同时导出“未标记（待定）”照片（只排除已标淘汰）</span>
+                            <span>把还没标过的“待定”照片也一起带上（只排除已淘汰）</span>
                           </label>
                         </div>
                       )}
 
                       {mode === "move_split" && (
                         <div className="space-y-2.5 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 text-xs">
-                          <div className="font-medium text-neutral-200">原地原子分流策略（绝不永久删除）</div>
+                          <div className="font-medium text-neutral-200">不额外占空间 · 自动分类整理</div>
+                          <p className="text-[11px] leading-relaxed text-neutral-400">
+                            直接把当前文件夹里的照片分门别类挪进子文件夹，绝不真删，随时都能拖回来。
+                          </p>
                           <div className="grid grid-cols-2 gap-2">
                             <button
                               type="button"
@@ -239,9 +261,9 @@ export function SettlementModal({
                                   : "border-white/[0.08] text-neutral-300 hover:bg-white/[0.05]"
                               )}
                             >
-                              <div className="font-medium">双向分流</div>
+                              <div className="font-medium">精选和废片分开</div>
                               <div className="mt-0.5 text-[10px] text-neutral-400">
-                                入选 → _Selected，淘汰 → _Rejected
+                                精选挪进 _Selected，淘汰挪进 _Rejected
                               </div>
                             </button>
                             <button
@@ -254,9 +276,9 @@ export function SettlementModal({
                                   : "border-white/[0.08] text-neutral-300 hover:bg-white/[0.05]"
                               )}
                             >
-                              <div className="font-medium">仅清理废片</div>
+                              <div className="font-medium">只收走淘汰废片</div>
                               <div className="mt-0.5 text-[10px] text-neutral-400">
-                                好图留原地，仅淘汰 → _Rejected
+                                好照片留在原处，只把淘汰挪进 _Rejected
                               </div>
                             </button>
                           </div>
@@ -264,8 +286,8 @@ export function SettlementModal({
                       )}
 
                       {mode === "write_xmp" && (
-                        <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 text-xs text-neutral-300">
-                          在源目录生成 Lightroom / Capture One 兼容的标准 <code className="home-mono text-white">.xmp</code> 侧车文件，写入星级与 Pick/Reject 旗标，原照片文件字节零修改。
+                        <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 text-xs leading-relaxed text-neutral-300">
+                          不挪动也不复制照片，直接生成 Lightroom / Capture One 能识别的标记文件（<code className="home-mono text-white">.xmp</code>）。之后拖进后期软件，会自动带上你的星级和精选/淘汰标记。
                         </div>
                       )}
 
@@ -273,7 +295,7 @@ export function SettlementModal({
                       {preview && (
                         <div className="grid grid-cols-3 gap-2 rounded-xl border border-white/[0.1] bg-black/50 p-3">
                           <div>
-                            <div className="text-[11px] text-neutral-400">本次操作文件</div>
+                            <div className="text-[11px] text-neutral-400">将处理文件</div>
                             <div className="home-mono mt-0.5 text-base font-semibold text-white">
                               <NumberFlow value={preview.totalFiles} /> 个
                             </div>
@@ -282,16 +304,16 @@ export function SettlementModal({
                             </div>
                           </div>
                           <div>
-                            <div className="text-[11px] text-neutral-400">预计数据体积</div>
+                            <div className="text-[11px] text-neutral-400">占用空间</div>
                             <div className="home-mono mt-0.5 text-base font-semibold text-white">
                               {formatBytes(preview.totalBytes)}
                             </div>
                             <div className="text-[10px] text-neutral-500">
-                              入选 {preview.pickedPhotos} 组 · 淘汰 {preview.rejectedPhotos} 组
+                              精选 {preview.pickedPhotos} 张 · 淘汰 {preview.rejectedPhotos} 张
                             </div>
                           </div>
                           <div>
-                            <div className="text-[11px] text-neutral-400">相对全量拷贝节省</div>
+                            <div className="text-[11px] text-neutral-400">少拷体积</div>
                             <div className="home-mono mt-0.5 text-base font-semibold text-emerald-400">
                               {preview.savedPercent.toFixed(0)}%
                             </div>
@@ -304,7 +326,7 @@ export function SettlementModal({
 
                       {preview?.warnings && preview.warnings.length > 0 && (
                         <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                          {preview.warnings[0]}
+                          {localizeWarning(preview.warnings[0])}
                         </div>
                       )}
 
@@ -342,21 +364,21 @@ export function SettlementModal({
                           <SlideToConfirm
                             label={
                               mode === "copy_picks"
-                                ? "滑动确认 · 安全提取入选照片"
+                                ? "向右滑动 · 复制精选照片"
                                 : mode === "move_split"
-                                ? "滑动确认 · 原地安全分流"
-                                : "滑动确认 · 写入 XMP 侧车"
+                                ? "向右滑动 · 分类整理原文件夹"
+                                : "向右滑动 · 生成 Lightroom 标记"
                             }
-                            confirmingLabel="正在处理文件"
-                            doneLabel="结算已完成"
+                            confirmingLabel="正在处理照片"
+                            doneLabel="已经完成"
                             disabled={!preview || preview.totalFiles === 0}
                             resetAfter={2000}
                             onConfirm={handleConfirm}
-                            className="w-full"
+                            className="w-full max-w-none"
                           />
                           <div className="flex items-center justify-center gap-1.5 text-[11px] text-neutral-500">
                             <ShieldCheck className="size-3.5 text-emerald-500/80" />
-                            <span>全程防覆盖与原子安全保护，绝不执行永久物理删除</span>
+                            <span>全程防重名覆盖，绝不会永久删除任何原片</span>
                           </div>
                         </div>
                       )}

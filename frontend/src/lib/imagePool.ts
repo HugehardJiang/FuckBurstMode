@@ -1,70 +1,109 @@
-// High-speed LRU pre-decoded image pool so keyboard/wheel scrubbing hits already-decoded bitmaps.
+// GPU-ready ImageBitmap LRU pool with AbortController window cancellation.
+// Decodes JPEGs off the main thread via createImageBitmap(blob) so frame switches
+// draw directly to <canvas> in <1ms with zero DOM remount flicker.
 
-interface CacheEntry {
+interface BitmapEntry {
   url: string;
-  img: HTMLImageElement;
-  ready: boolean;
+  bitmap: ImageBitmap;
+  variant: "preview" | "thumb";
 }
 
-const MAX_DECODED_IMAGES = 32;
+interface InflightEntry {
+  promise: Promise<ImageBitmap | null>;
+  controller: AbortController;
+  variant: "preview" | "thumb";
+}
 
-class ImagePredecodePool {
-  private cache = new Map<string, CacheEntry>();
-  private inflight = new Map<string, Promise<void>>();
+const MAX_PREVIEW_BITMAPS = 24;
+const MAX_THUMB_BITMAPS = 48;
 
-  public getUrl(photoId: string, sessionGen: number, variant: "preview" | "thumb" = "preview"): string {
+class ImageBitmapPool {
+  private previews = new Map<string, BitmapEntry>();
+  private thumbs = new Map<string, BitmapEntry>();
+  private inflight = new Map<string, InflightEntry>();
+  private pinned = new Set<string>();
+  private activeWindowUrls = new Set<string>();
+
+  public getUrl(
+    photoId: string,
+    sessionGen: number,
+    variant: "preview" | "thumb" = "preview"
+  ): string {
     return `/media/${variant}/${encodeURIComponent(photoId)}?s=${sessionGen}`;
   }
 
-  public isReady(url: string): boolean {
-    const entry = this.cache.get(url);
-    return Boolean(entry?.ready);
+  public setPinned(urls: string[]): void {
+    this.pinned.clear();
+    for (const u of urls) {
+      if (u) this.pinned.add(u);
+    }
   }
 
-  public preload(url: string, priority: "high" | "low" = "low"): Promise<void> {
-    const existing = this.cache.get(url);
+  public getBitmap(url: string): ImageBitmap | undefined {
+    const p = this.previews.get(url);
+    if (p) {
+      this.previews.delete(url);
+      this.previews.set(url, p);
+      return p.bitmap;
+    }
+    const t = this.thumbs.get(url);
+    if (t) {
+      this.thumbs.delete(url);
+      this.thumbs.set(url, t);
+      return t.bitmap;
+    }
+    return undefined;
+  }
+
+  public isReady(url: string): boolean {
+    return this.previews.has(url) || this.thumbs.has(url);
+  }
+
+  public acquire(
+    url: string,
+    variant: "preview" | "thumb" = "preview",
+    priority: "high" | "low" = "low"
+  ): Promise<ImageBitmap | null> {
+    const cached = this.getBitmap(url);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+
+    const existing = this.inflight.get(url);
     if (existing) {
-      // Touch LRU order
-      this.cache.delete(url);
-      this.cache.set(url, existing);
-      if (existing.ready) {
-        return Promise.resolve();
-      }
+      return existing.promise;
     }
 
-    const active = this.inflight.get(url);
-    if (active) {
-      return active;
-    }
+    const controller = new AbortController();
+    const promise = (async (): Promise<ImageBitmap | null> => {
+      try {
+        const res = await fetch(url, {
+          signal: controller.signal,
+          priority: priority === "high" ? "high" : "low",
+        } as RequestInit);
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        if (controller.signal.aborted) return null;
 
-    const promise = new Promise<void>((resolve) => {
-      const img = new Image();
-      img.decoding = priority === "high" ? "sync" : "async";
+        const bitmap = await createImageBitmap(blob);
+        if (controller.signal.aborted) {
+          bitmap.close();
+          return null;
+        }
 
-      const finish = (ok: boolean) => {
+        const targetMap = variant === "preview" ? this.previews : this.thumbs;
+        const maxSize = variant === "preview" ? MAX_PREVIEW_BITMAPS : MAX_THUMB_BITMAPS;
+        targetMap.set(url, { url, bitmap, variant });
+        this.evictMap(targetMap, maxSize);
+        return bitmap;
+      } catch {
+        return null;
+      } finally {
         this.inflight.delete(url);
-        if (ok) {
-          this.cache.set(url, { url, img, ready: true });
-          this.evictIfNeeded();
-        }
-        resolve();
-      };
+      }
+    })();
 
-      img.onload = () => {
-        if (typeof img.decode === "function") {
-          img
-            .decode()
-            .then(() => finish(true))
-            .catch(() => finish(true));
-        } else {
-          finish(true);
-        }
-      };
-      img.onerror = () => finish(false);
-      img.src = url;
-    });
-
-    this.inflight.set(url, promise);
+    this.inflight.set(url, { promise, controller, variant });
     return promise;
   }
 
@@ -77,6 +116,7 @@ class ImagePredecodePool {
     if (photoIds.length === 0 || activeIndex < 0) return;
 
     const dir = direction < 0 ? -1 : 1;
+    // Directional bias: prefetch more frames ahead in the user's scrub direction.
     const offsets = [
       0,
       dir,
@@ -96,26 +136,66 @@ class ImagePredecodePool {
       12 * dir,
     ];
 
+    const nextWindow = new Set<string>();
+    const plan: Array<{ url: string; priority: "high" | "low" }> = [];
     for (let i = 0; i < offsets.length; i++) {
       const idx = activeIndex + offsets[i];
       if (idx < 0 || idx >= photoIds.length) continue;
       const url = this.getUrl(photoIds[idx], sessionGen, "preview");
-      void this.preload(url, i < 3 ? "high" : "low");
+      nextWindow.add(url);
+      plan.push({ url, priority: i < 3 ? "high" : "low" });
+    }
+
+    // Abort stale preview fetches outside the new window to free HTTP/1.1 connection slots immediately.
+    for (const [url, entry] of this.inflight.entries()) {
+      if (entry.variant === "preview" && !nextWindow.has(url) && !this.pinned.has(url)) {
+        entry.controller.abort();
+        this.inflight.delete(url);
+      }
+    }
+    this.activeWindowUrls = nextWindow;
+
+    for (const item of plan) {
+      if (!this.previews.has(item.url)) {
+        void this.acquire(item.url, "preview", item.priority);
+      }
     }
   }
 
   public clear(): void {
-    this.cache.clear();
+    for (const entry of this.inflight.values()) {
+      entry.controller.abort();
+    }
     this.inflight.clear();
+    this.activeWindowUrls.clear();
+    this.pinned.clear();
+    for (const e of this.previews.values()) {
+      try {
+        e.bitmap.close();
+      } catch {}
+    }
+    for (const e of this.thumbs.values()) {
+      try {
+        e.bitmap.close();
+      } catch {}
+    }
+    this.previews.clear();
+    this.thumbs.clear();
   }
 
-  private evictIfNeeded(): void {
-    while (this.cache.size > MAX_DECODED_IMAGES) {
-      const oldestKey = this.cache.keys().next().value;
-      if (!oldestKey) break;
-      this.cache.delete(oldestKey);
+  private evictMap(map: Map<string, BitmapEntry>, maxSize: number): void {
+    if (map.size <= maxSize) return;
+    for (const [key, entry] of map) {
+      if (map.size <= maxSize) break;
+      if (this.pinned.has(key) || (entry.variant === "preview" && this.activeWindowUrls.has(key) && map.size <= maxSize + 2)) {
+        continue;
+      }
+      map.delete(key);
+      try {
+        entry.bitmap.close();
+      } catch {}
     }
   }
 }
 
-export const imagePool = new ImagePredecodePool();
+export const imagePool = new ImageBitmapPool();

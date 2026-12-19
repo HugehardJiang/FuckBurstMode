@@ -202,12 +202,12 @@ func TestEndToEndCullingAndSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	snap, err := app.OpenFolder(photoDir)
+	sum, err := app.OpenFolder(photoDir)
 	if err != nil {
 		t.Fatalf("OpenFolder: %v", err)
 	}
-	if len(snap.Photos) != 5 {
-		t.Fatalf("expected 5 bundled LogicalPhotos, got %d", len(snap.Photos))
+	if sum.TotalCount != 5 {
+		t.Fatalf("expected 5 bundled LogicalPhotos, got %d", sum.TotalCount)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -217,42 +217,53 @@ func TestEndToEndCullingAndSettlement(t *testing.T) {
 	}
 
 	// Recluster at 650ms: expect 3 bursts ([DSC0001, DSC0002], [IMG_0010, IMG_0011], [NIK_0100])
-	bursts := app.ReclusterBursts(650)
-	if len(bursts) != 3 {
-		t.Fatalf("expected 3 bursts, got %d: %+v", len(bursts), bursts)
+	sum = app.ReclusterBursts(650)
+	if sum.BurstCount != 3 {
+		t.Fatalf("expected 3 bursts, got %d: %+v", sum.BurstCount, sum)
 	}
-	if len(bursts[0].PhotoIDs) != 2 || len(bursts[1].PhotoIDs) != 2 || len(bursts[2].PhotoIDs) != 1 {
-		t.Fatalf("unexpected burst sizes: %+v", bursts)
+	bWin := app.GetBurstWindow(0, 10)
+	if len(bWin.Items) != 3 || bWin.Items[0].PhotoCount != 2 || bWin.Items[1].PhotoCount != 2 || bWin.Items[2].PhotoCount != 1 {
+		t.Fatalf("unexpected burst window: %+v", bWin.Items)
 	}
+
+	pWin := app.GetPhotoWindow("all", bWin.Items[0].ID, 0, 10)
+	if len(pWin.Items) != 2 {
+		t.Fatalf("expected 2 photos in burst[0], got %d", len(pWin.Items))
+	}
+	dsc1ID := pWin.Items[0].Photo.ID
+	dsc2ID := pWin.Items[1].Photo.ID
+	b1FirstID := bWin.Items[1].FirstPhotoID
+	b2FirstID := bWin.Items[2].FirstPhotoID
 
 	// Pick DSC0002 (bundled ARW+JPG), then KeepPicksRejectRest on burst[0]
-	dsc2ID := bursts[0].PhotoIDs[1]
 	res := app.SetMark(dsc2ID, string(session.MarkPick))
-	if res.States[dsc2ID].Mark != session.MarkPick {
-		t.Fatalf("expected DSC0002 marked pick")
+	if res.Changed[dsc2ID].Mark != session.MarkPick || res.PickedCount != 1 {
+		t.Fatalf("expected DSC0002 marked pick in incremental delta: %+v", res)
 	}
 
-	keepRes := app.KeepPicksRejectRest(bursts[0].ID)
+	keepRes := app.KeepPicksRejectRest(bWin.Items[0].ID)
 	if keepRes.AffectedCount != 1 {
 		t.Fatalf("expected 1 photo rejected in burst[0], got %d", keepRes.AffectedCount)
 	}
-	if keepRes.NextPhotoID != bursts[1].PhotoIDs[0] {
-		t.Fatalf("expected next cursor %s, got %s", bursts[1].PhotoIDs[0], keepRes.NextPhotoID)
+	if keepRes.NextPhoto == nil || keepRes.NextPhoto.Photo.ID != b1FirstID {
+		t.Fatalf("expected next cursor %s, got %+v", b1FirstID, keepRes.NextPhoto)
 	}
 
-	// Undo & Redo
-	undoRes := app.Undo()
-	if undoRes.States[bursts[0].PhotoIDs[0]].Mark != session.MarkUnmarked {
-		t.Fatalf("expected undo to restore DSC0001 unmarked")
+	// Undo & Redo via O(1) GetPhotoView check
+	app.Undo()
+	v1, err := app.GetPhotoView(dsc1ID, "all")
+	if err != nil || v1.State.Mark != session.MarkUnmarked {
+		t.Fatalf("expected undo to restore DSC0001 unmarked, got %+v err=%v", v1.State, err)
 	}
-	redoRes := app.Redo()
-	if redoRes.States[bursts[0].PhotoIDs[0]].Mark != session.MarkReject {
-		t.Fatalf("expected redo to restore DSC0001 reject")
+	app.Redo()
+	v1, err = app.GetPhotoView(dsc1ID, "all")
+	if err != nil || v1.State.Mark != session.MarkReject {
+		t.Fatalf("expected redo to restore DSC0001 reject, got %+v err=%v", v1.State, err)
 	}
 
 	// Verify HTTP /media/preview/{id} and /media/thumb/{id} serve valid JPEGs for CR3 and ARW+JPG
 	mw := app.MediaMiddleware(nil)
-	for _, pid := range []string{dsc2ID, bursts[1].PhotoIDs[0], bursts[2].PhotoIDs[0]} {
+	for _, pid := range []string{dsc2ID, b1FirstID, b2FirstID} {
 		req := httptest.NewRequest(http.MethodGet, "/media/preview/"+pid, nil)
 		rec := httptest.NewRecorder()
 		mw.ServeHTTP(rec, req)
@@ -277,8 +288,8 @@ func TestEndToEndCullingAndSettlement(t *testing.T) {
 	}
 
 	// Also mark IMG_0010.CR3 as pick and NIK_0100.NEF as reject
-	app.SetMark(bursts[1].PhotoIDs[0], string(session.MarkPick))
-	app.RejectBurst(bursts[2].ID)
+	app.SetMark(b1FirstID, string(session.MarkPick))
+	app.RejectBurst(bWin.Items[2].ID)
 
 	// 1. copy_picks settlement (must leave photoDir untouched and bundle ARW+JPG)
 	exportDir := filepath.Join(t.TempDir(), "exported")

@@ -1,7 +1,9 @@
 import type {
-  BurstGroup,
-  FolderSnapshot,
+  BurstWindowResult,
+  FolderSummary,
   MutationResult,
+  PhotoView,
+  PhotoWindowResult,
   RecentFolder,
   SettlePreview,
   SettleRequest,
@@ -16,11 +18,24 @@ declare global {
           OpenFolderDialog: () => Promise<string>;
           OpenTargetFolderDialog: () => Promise<string>;
           GetRecentFolders: () => Promise<RecentFolder[]>;
-          OpenFolder: (dir: string) => Promise<FolderSnapshot>;
-          OpenTutorialSample: () => Promise<FolderSnapshot>;
-          ReclusterBursts: (thresholdMs: number) => Promise<BurstGroup[]>;
+          OpenFolder: (dir: string) => Promise<FolderSummary>;
+          OpenTutorialSample: () => Promise<FolderSummary>;
+          ReclusterBursts: (thresholdMs: number) => Promise<FolderSummary>;
+          GetBurstWindow: (offset: number, limit: number) => Promise<BurstWindowResult>;
+          GetPhotoWindow: (
+            filter: string,
+            burstID: string,
+            offset: number,
+            limit: number
+          ) => Promise<PhotoWindowResult>;
+          GetPhotoView: (photoID: string, filter: string) => Promise<PhotoView>;
+          StepPhoto: (currentPhotoID: string, delta: number, filter: string) => Promise<PhotoView>;
+          StepBurst: (currentBurstIdx: number, delta: number, filter: string) => Promise<PhotoView>;
+          JumpToEdge: (end: boolean, filter: string) => Promise<PhotoView>;
+          GetCompareViews: (activePhotoID: string, filter: string) => Promise<PhotoView[]>;
           SetMark: (photoID: string, mark: string) => Promise<MutationResult>;
           SetRating: (photoID: string, rating: number) => Promise<MutationResult>;
+          PickBurst: (burstID: string) => Promise<MutationResult>;
           KeepPicksRejectRest: (burstID: string) => Promise<MutationResult>;
           RejectBurst: (burstID: string) => Promise<MutationResult>;
           ClearAllMarks: () => Promise<MutationResult>;
@@ -59,8 +74,20 @@ export const bridge = {
   openFolder: (dir: string) => getApp().OpenFolder(dir),
   openTutorialSample: () => getApp().OpenTutorialSample(),
   reclusterBursts: (thresholdMs: number) => getApp().ReclusterBursts(thresholdMs),
+  getBurstWindow: (offset: number, limit: number) => getApp().GetBurstWindow(offset, limit),
+  getPhotoWindow: (filter: string, burstID: string, offset: number, limit: number) =>
+    getApp().GetPhotoWindow(filter, burstID, offset, limit),
+  getPhotoView: (photoID: string, filter: string) => getApp().GetPhotoView(photoID, filter),
+  stepPhoto: (currentPhotoID: string, delta: number, filter: string) =>
+    getApp().StepPhoto(currentPhotoID, delta, filter),
+  stepBurst: (currentBurstIdx: number, delta: number, filter: string) =>
+    getApp().StepBurst(currentBurstIdx, delta, filter),
+  jumpToEdge: (end: boolean, filter: string) => getApp().JumpToEdge(end, filter),
+  getCompareViews: (activePhotoID: string, filter: string) =>
+    getApp().GetCompareViews(activePhotoID, filter),
   setMark: (photoID: string, mark: string) => getApp().SetMark(photoID, mark),
   setRating: (photoID: string, rating: number) => getApp().SetRating(photoID, rating),
+  pickBurst: (burstID: string) => getApp().PickBurst(burstID),
   keepPicksRejectRest: (burstID: string) => getApp().KeepPicksRejectRest(burstID),
   rejectBurst: (burstID: string) => getApp().RejectBurst(burstID),
   clearAllMarks: () => getApp().ClearAllMarks(),

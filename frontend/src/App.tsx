@@ -1,4 +1,4 @@
-import { Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ContactSheet, type ContactSheetItem } from "@/components/bui/contact-sheet";
 import { EmptyState } from "@/components/bui/empty-state";
@@ -28,12 +28,12 @@ import { bridge } from "@/lib/bridge";
 import { formatTimestampMs, getBundleLabel } from "@/lib/format";
 import { imagePool } from "@/lib/imagePool";
 import type {
-  BurstGroup,
-  FolderSnapshot,
-  LogicalPhoto,
+  FolderSummary,
   Mark,
   MutationResult,
   PhotoState,
+  PhotoView,
+  PhotoWindowResult,
   RecentFolder,
   ScanProgressPayload,
   SettleProgressPayload,
@@ -41,6 +41,7 @@ import type {
 } from "@/types/cull";
 
 const EMPTY_STATE: PhotoState = { mark: "", rating: 0 };
+const GRID_PAGE_SIZE = 120;
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -49,11 +50,21 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 export default function App() {
-  const [snapshot, setSnapshot] = useState<FolderSnapshot | null>(null);
+  // Constant O(1) memory state: frontend NEVER holds full million-photo arrays or maps.
+  const [summary, setSummary] = useState<FolderSummary | null>(null);
+  const [activePhoto, setActivePhoto] = useState<PhotoView | null>(null);
+  const [compareViews, setCompareViews] = useState<PhotoView[]>([]);
+  const [gridPage, setGridPage] = useState(0);
+  const [gridWindow, setGridWindow] = useState<PhotoWindowResult>({
+    offset: 0,
+    total: 0,
+    dataVersion: 0,
+    items: [],
+  });
+
   const [recentFolders, setRecentFolders] = useState<RecentFolder[]>([]);
   const [isOpening, setIsOpening] = useState(false);
 
-  const [activePhotoId, setActivePhotoId] = useState("");
   const [viewMode, setViewMode] = useState<ViewMode>("single");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [burstGrouping, setBurstGrouping] = useState(true);
@@ -82,6 +93,10 @@ export default function App() {
   const directionRef = useRef<number>(1);
   const clusterTimerRef = useRef<number | undefined>(undefined);
   const savePulseRef = useRef<number | undefined>(undefined);
+  const notifyRafRef = useRef<number>(0);
+
+  const sessionGen = summary?.sessionGen ?? 1;
+  const dataVersion = summary?.dataVersion ?? 0;
 
   const upsertTask = useCallback((task: IslandTask) => {
     setTasks((prev) => {
@@ -106,6 +121,139 @@ export default function App() {
     }, 240);
   }, []);
 
+  const applySummary = useCallback((sum: FolderSummary, resetView = false) => {
+    setSummary(sum);
+    setActivePhoto(sum.activePhoto ?? null);
+    if (resetView) {
+      setZoomed(false);
+      setFilterMode("all");
+      setViewMode("single");
+      setGridPage(0);
+    }
+  }, []);
+
+  // Load recent folders on mount
+  useEffect(() => {
+    bridge
+      .getRecentFolders()
+      .then((list) => setRecentFolders(list ?? []))
+      .catch(() => {});
+  }, []);
+
+  // Trigger GPU ImageBitmap pre-decoding + rAF-coalesced backend prefetch when active photo changes.
+  useEffect(() => {
+    if (!summary || !activePhoto) return;
+    const neighbors = activePhoto.neighborIds;
+    if (neighbors && neighbors.length > 0) {
+      const localIdx = neighbors.indexOf(activePhoto.photo.id);
+      imagePool.preloadWindow(
+        neighbors,
+        localIdx >= 0 ? localIdx : 0,
+        directionRef.current,
+        summary.sessionGen
+      );
+    }
+
+    const idx = activePhoto.index;
+    const dir = directionRef.current;
+    if (notifyRafRef.current) {
+      window.cancelAnimationFrame(notifyRafRef.current);
+    }
+    notifyRafRef.current = window.requestAnimationFrame(() => {
+      notifyRafRef.current = 0;
+      void bridge.notifyActivePhoto(idx, dir);
+    });
+  }, [activePhoto?.photo.id, activePhoto?.index, activePhoto?.neighborIds, summary?.sessionGen]);
+
+  // Fetch compare views only while in compare mode.
+  useEffect(() => {
+    if (!summary || viewMode !== "compare" || !activePhoto) return;
+    let cancelled = false;
+    bridge
+      .getCompareViews(activePhoto.photo.id, filterMode)
+      .then((views) => {
+        if (!cancelled) setCompareViews(views ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activePhoto?.photo.id, dataVersion, filterMode, summary?.sessionGen, viewMode]);
+
+  // Fetch current 120-photo contact sheet page only while in grid mode.
+  useEffect(() => {
+    if (!summary || viewMode !== "grid") return;
+    let cancelled = false;
+    bridge
+      .getPhotoWindow(filterMode, "", gridPage * GRID_PAGE_SIZE, GRID_PAGE_SIZE)
+      .then((res) => {
+        if (!cancelled) setGridWindow(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [dataVersion, filterMode, gridPage, summary?.sessionGen, viewMode]);
+
+  const openDirectory = useCallback(
+    async (dir: string) => {
+      if (!dir) return;
+      setIsOpening(true);
+      imagePool.clear();
+      try {
+        const sum = await bridge.openFolder(dir);
+        applySummary(sum, true);
+        setLastSavedAt(Date.now());
+        setSaveStatus("saved");
+
+        if (!sum.metaComplete && sum.totalCount > 0) {
+          upsertTask({
+            id: `scan-${sum.sessionGen}`,
+            label: "正在解析 EXIF 与连拍栈",
+            detail: `0 / ${sum.totalCount.toLocaleString()}`,
+            status: "running",
+            progress: 0,
+          });
+        } else if (sum.totalCount > 0) {
+          upsertTask({
+            id: `scan-${sum.sessionGen}`,
+            label: `已打开 ${sum.totalCount.toLocaleString()} 组照片`,
+            status: "done",
+          });
+        }
+
+        const list = await bridge.getRecentFolders();
+        setRecentFolders(list ?? []);
+      } catch (err) {
+        upsertTask({
+          id: `open-err-${Date.now()}`,
+          label: "打开目录失败",
+          detail: String(err),
+          status: "error",
+        });
+      } finally {
+        setIsOpening(false);
+      }
+    },
+    [applySummary, upsertTask]
+  );
+
+  const handleOpenFolderDialog = useCallback(async () => {
+    try {
+      const dir = await bridge.openFolderDialog();
+      if (dir) {
+        await openDirectory(dir);
+      }
+    } catch (err) {
+      upsertTask({
+        id: `dialog-err-${Date.now()}`,
+        label: "无法打开目录选择器",
+        detail: String(err),
+        status: "error",
+      });
+    }
+  }, [openDirectory, upsertTask]);
+
   const startSandboxTutorial = useCallback(async () => {
     setWelcomeOpen(false);
     try {
@@ -114,17 +262,13 @@ export default function App() {
     setIsOpening(true);
     imagePool.clear();
     try {
-      const snap = await bridge.openTutorialSample();
-      setSnapshot(snap);
-      setZoomed(false);
-      setFilterMode("all");
-      setViewMode("single");
+      const sum = await bridge.openTutorialSample();
+      applySummary(sum, true);
       setBurstGrouping(true);
       setShowLeftRail(true);
       setShowRightPanel(true);
       setLastSavedAt(Date.now());
       setSaveStatus("saved");
-      setActivePhotoId(snap.photos[0]?.id ?? "");
       setTourFlags(INITIAL_TOUR_FLAGS);
       setTourStep(0);
       setTourOpen(true);
@@ -138,7 +282,7 @@ export default function App() {
     } finally {
       setIsOpening(false);
     }
-  }, [upsertTask]);
+  }, [applySummary, upsertTask]);
 
   const startCurrentFolderTutorial = useCallback(() => {
     setWelcomeOpen(false);
@@ -171,83 +315,7 @@ export default function App() {
     }
   }, []);
 
-  // Load recent folders on mount
-  useEffect(() => {
-    bridge
-      .getRecentFolders()
-      .then((list) => setRecentFolders(list ?? []))
-      .catch(() => {});
-  }, []);
-
-  const openDirectory = useCallback(
-    async (dir: string) => {
-      if (!dir) return;
-      setIsOpening(true);
-      imagePool.clear();
-      try {
-        const snap = await bridge.openFolder(dir);
-        setSnapshot(snap);
-        setZoomed(false);
-        setFilterMode("all");
-        setViewMode("single");
-        setLastSavedAt(Date.now());
-        setSaveStatus("saved");
-
-        const initialId =
-          snap.lastPhotoId && snap.photos.some((p) => p.id === snap.lastPhotoId)
-            ? snap.lastPhotoId
-            : snap.photos[0]?.id ?? "";
-        setActivePhotoId(initialId);
-
-        if (!snap.metaComplete && snap.photos.length > 0) {
-          upsertTask({
-            id: `scan-${snap.sessionGen}`,
-            label: "正在解析 EXIF 与连拍栈",
-            detail: `0 / ${snap.photos.length}`,
-            status: "running",
-            progress: 0,
-          });
-        } else if (snap.photos.length > 0) {
-          upsertTask({
-            id: `scan-${snap.sessionGen}`,
-            label: `已打开 ${snap.photos.length} 组照片`,
-            status: "done",
-          });
-        }
-
-        const list = await bridge.getRecentFolders();
-        setRecentFolders(list ?? []);
-      } catch (err) {
-        upsertTask({
-          id: `open-err-${Date.now()}`,
-          label: "打开目录失败",
-          detail: String(err),
-          status: "error",
-        });
-      } finally {
-        setIsOpening(false);
-      }
-    },
-    [upsertTask]
-  );
-
-  const handleOpenFolderDialog = useCallback(async () => {
-    try {
-      const dir = await bridge.openFolderDialog();
-      if (dir) {
-        await openDirectory(dir);
-      }
-    } catch (err) {
-      upsertTask({
-        id: `dialog-err-${Date.now()}`,
-        label: "无法打开目录选择器",
-        detail: String(err),
-        status: "error",
-      });
-    }
-  }, [openDirectory, upsertTask]);
-
-  // Subscribe to Wails backend events (scan progress, completion, file drops, settle progress)
+  // Subscribe to lightweight Wails events
   useEffect(() => {
     const offDrop = bridge.onEvent<string[]>("files:dropped", (paths) => {
       if (Array.isArray(paths) && paths.length > 0) {
@@ -260,30 +328,25 @@ export default function App() {
       upsertTask({
         id: `scan-${p.sessionGen}`,
         label: "正在解析 EXIF 与连拍栈",
-        detail: `${p.done} / ${p.total}`,
+        detail: `${p.done.toLocaleString()} / ${p.total.toLocaleString()}`,
         status: "running",
         progress: p.total > 0 ? p.done / p.total : 0,
       });
     });
 
-    const offComplete = bridge.onEvent<FolderSnapshot>("scan:complete", (completed) => {
+    const offComplete = bridge.onEvent<FolderSummary>("scan:complete", (completed) => {
       if (!completed) return;
-      setSnapshot((prev) => {
-        if (prev && prev.sessionGen !== completed.sessionGen) {
-          return prev;
-        }
+      setSummary((prev) => {
+        if (prev && prev.sessionGen !== completed.sessionGen) return prev;
         return completed;
       });
-      setActivePhotoId((prevId) => {
-        if (prevId && completed.photos.some((p) => p.id === prevId)) {
-          return prevId;
-        }
-        return completed.photos[0]?.id ?? "";
-      });
+      if (completed.activePhoto) {
+        setActivePhoto(completed.activePhoto);
+      }
       upsertTask({
         id: `scan-${completed.sessionGen}`,
-        label: `连拍分组就绪 · ${completed.bursts.length} 组`,
-        detail: `${completed.photos.length} 张`,
+        label: `连拍分组就绪 · ${completed.burstCount.toLocaleString()} 组`,
+        detail: `${completed.totalCount.toLocaleString()} 张`,
         status: "done",
       });
     });
@@ -292,8 +355,8 @@ export default function App() {
       if (!p) return;
       upsertTask({
         id: "settle-op",
-        label: "正在安全结算文件",
-        detail: `${p.done} / ${p.total}`,
+        label: "正在处理照片",
+        detail: `${p.done.toLocaleString()} / ${p.total.toLocaleString()}`,
         status: "running",
         progress: p.total > 0 ? p.done / p.total : 0,
       });
@@ -307,205 +370,187 @@ export default function App() {
     };
   }, [openDirectory, upsertTask]);
 
-  // Derived indexes & maps
-  const photos = snapshot?.photos ?? [];
-  const bursts = snapshot?.bursts ?? [];
-  const states = snapshot?.states ?? {};
-  const sessionGen = snapshot?.sessionGen ?? 1;
-
-  const photosById = useMemo(() => {
-    const map = new Map<string, LogicalPhoto>();
-    for (const p of photos) {
-      map.set(p.id, p);
-    }
-    return map;
-  }, [photos]);
-
-  const burstByPhotoId = useMemo(() => {
-    const map = new Map<string, BurstGroup>();
-    for (const b of bursts) {
-      for (const pid of b.photoIds) {
-        map.set(pid, b);
+  const applyMutation = useCallback(
+    (res: MutationResult, refreshActive = false) => {
+      setSummary((prev) =>
+        prev
+          ? {
+              ...prev,
+              pickedCount: res.pickedCount,
+              rejectedCount: res.rejectedCount,
+              dataVersion: res.dataVersion,
+              canUndo: res.canUndo,
+              canRedo: res.canRedo,
+            }
+          : prev
+      );
+      if (res.nextPhoto) {
+        setActivePhoto(res.nextPhoto);
+      } else if (refreshActive && activePhoto) {
+        void bridge
+          .getPhotoView(activePhoto.photo.id, filterMode)
+          .then((v) => setActivePhoto(v))
+          .catch(() => {});
       }
-    }
-    return map;
-  }, [bursts]);
+      pulseSaved();
+    },
+    [activePhoto, filterMode, pulseSaved]
+  );
 
-  const filteredPhotos = useMemo(() => {
-    if (filterMode === "all") return photos;
-    return photos.filter((p) => {
-      const m = states[p.id]?.mark ?? "";
-      if (filterMode === "pick") return m === "pick";
-      if (filterMode === "reject") return m === "reject";
-      return m === "";
-    });
-  }, [filterMode, photos, states]);
+  const handleSelectPhotoId = useCallback(
+    async (photoId: string) => {
+      if (!photoId) return;
+      try {
+        const view = await bridge.getPhotoView(photoId, filterMode);
+        setActivePhoto(view);
+      } catch {}
+    },
+    [filterMode]
+  );
 
-  const { pickedCount, rejectedCount } = useMemo(() => {
-    let picks = 0;
-    let rejects = 0;
-    for (const p of photos) {
-      const m = states[p.id]?.mark;
-      if (m === "pick") picks++;
-      else if (m === "reject") rejects++;
-    }
-    return { pickedCount: picks, rejectedCount: rejects };
-  }, [photos, states]);
-
-  // Ensure activePhotoId stays valid inside filteredPhotos when filter changes
-  useEffect(() => {
-    if (filteredPhotos.length === 0) return;
-    if (!filteredPhotos.some((p) => p.id === activePhotoId)) {
-      setActivePhotoId(filteredPhotos[0].id);
-    }
-  }, [activePhotoId, filteredPhotos]);
-
-  const activePhoto = photosById.get(activePhotoId) ?? filteredPhotos[0];
-  const activeBurst = activePhoto ? burstByPhotoId.get(activePhoto.id) : undefined;
-
-  const activePhotoGlobalIndex = useMemo(() => {
-    if (!activePhoto) return -1;
-    return photos.findIndex((p) => p.id === activePhoto.id);
-  }, [activePhoto, photos]);
-
-  // Trigger dual backend + frontend prefetch window on active photo change
-  useEffect(() => {
-    if (!snapshot || activePhotoGlobalIndex < 0) return;
-    const ids = photos.map((p) => p.id);
-    imagePool.preloadWindow(ids, activePhotoGlobalIndex, directionRef.current, sessionGen);
-    void bridge.notifyActivePhoto(activePhotoGlobalIndex, directionRef.current);
-  }, [activePhotoGlobalIndex, photos, sessionGen, snapshot]);
-
-  // Filmstrip photos for bottom timeline
-  const timelinePhotos = useMemo(() => {
-    if (burstGrouping && activeBurst && filterMode === "all") {
-      return activeBurst.photoIds
-        .map((id) => photosById.get(id))
-        .filter((p): p is LogicalPhoto => Boolean(p));
-    }
-    return filteredPhotos;
-  }, [activeBurst, burstGrouping, filterMode, filteredPhotos, photosById]);
-
-  // Compare view photos (2-4 frames from current burst, or adjacent visible photos)
-  const comparePhotos = useMemo(() => {
-    if (!activePhoto) return [];
-    if (activeBurst && activeBurst.photoIds.length > 1) {
-      const burstPhotos = activeBurst.photoIds
-        .map((id) => photosById.get(id))
-        .filter((p): p is LogicalPhoto => Boolean(p));
-      const picks = burstPhotos.filter((p) => states[p.id]?.mark === "pick");
-      const chosen: LogicalPhoto[] = [];
-      const addUnique = (p: LogicalPhoto) => {
-        if (chosen.length < 4 && !chosen.some((c) => c.id === p.id)) {
-          chosen.push(p);
-        }
-      };
-      addUnique(activePhoto);
-      for (const p of picks) addUnique(p);
-      const idxInBurst = burstPhotos.findIndex((p) => p.id === activePhoto.id);
-      for (let offset = 1; offset < burstPhotos.length && chosen.length < 4; offset++) {
-        if (idxInBurst + offset < burstPhotos.length) addUnique(burstPhotos[idxInBurst + offset]);
-        if (idxInBurst - offset >= 0) addUnique(burstPhotos[idxInBurst - offset]);
-      }
-      return chosen;
-    }
-
-    const idx = filteredPhotos.findIndex((p) => p.id === activePhoto.id);
-    if (idx === -1) return [activePhoto];
-    const start = Math.max(0, Math.min(idx, filteredPhotos.length - 2));
-    return filteredPhotos.slice(start, start + 2);
-  }, [activeBurst, activePhoto, filteredPhotos, photosById, states]);
-
-  const applyMutation = useCallback((res: MutationResult) => {
-    setSnapshot((prev) =>
-      prev
-        ? {
-            ...prev,
-            states: res.states,
-            canUndo: res.canUndo,
-            canRedo: res.canRedo,
-          }
-        : prev
-    );
-    if (res.nextPhotoId) {
-      setActivePhotoId(res.nextPhotoId);
-    }
-    pulseSaved();
-  }, [pulseSaved]);
+  const handleSelectBurstIndex = useCallback(
+    async (burstIndex: number) => {
+      try {
+        const view = await bridge.stepBurst(burstIndex, 0, filterMode);
+        setActivePhoto(view);
+      } catch {}
+    },
+    [filterMode]
+  );
 
   const handleStepPhoto = useCallback(
-    (delta: number) => {
-      if (filteredPhotos.length === 0) return;
+    async (delta: number) => {
+      if (!summary || !activePhoto) return;
       directionRef.current = delta >= 0 ? 1 : -1;
-      const curIdx = filteredPhotos.findIndex((p) => p.id === activePhoto?.id);
-      const nextIdx =
-        curIdx === -1
-          ? 0
-          : Math.min(filteredPhotos.length - 1, Math.max(0, curIdx + delta));
-      setActivePhotoId(filteredPhotos[nextIdx].id);
-      setTourFlags((f) => {
-        if (f.steppedFrame && (!zoomed || f.zoomStepped)) return f;
-        return {
-          ...f,
-          steppedFrame: true,
-          zoomStepped: f.zoomStepped || zoomed,
-        };
-      });
+      try {
+        const view = await bridge.stepPhoto(activePhoto.photo.id, delta, filterMode);
+        setActivePhoto(view);
+        setTourFlags((f) => {
+          if (f.steppedFrame && (!zoomed || f.zoomStepped)) return f;
+          return {
+            ...f,
+            steppedFrame: true,
+            zoomStepped: f.zoomStepped || zoomed,
+          };
+        });
+      } catch {}
     },
-    [activePhoto?.id, filteredPhotos, zoomed]
+    [activePhoto, filterMode, summary, zoomed]
   );
 
   const handleStepBurst = useCallback(
-    (delta: number) => {
-      if (bursts.length === 0) return;
+    async (delta: number) => {
+      if (!summary || !activePhoto) return;
       directionRef.current = delta >= 0 ? 1 : -1;
-      const curBurstIdx = activeBurst
-        ? bursts.findIndex((b) => b.id === activeBurst.id)
-        : 0;
-      const nextBurstIdx = Math.min(bursts.length - 1, Math.max(0, curBurstIdx + delta));
-      const target = bursts[nextBurstIdx];
-      if (target && target.photoIds.length > 0) {
-        setActivePhotoId(target.photoIds[0]);
+      try {
+        const view = await bridge.stepBurst(activePhoto.burstIndex, delta, filterMode);
+        setActivePhoto(view);
+      } catch {}
+    },
+    [activePhoto, filterMode, summary]
+  );
+
+  const handleJumpEdge = useCallback(
+    async (end: boolean) => {
+      try {
+        const view = await bridge.jumpToEdge(end, filterMode);
+        setActivePhoto(view);
+      } catch {}
+    },
+    [filterMode]
+  );
+
+  const handleFilterChange = useCallback(
+    (nextFilter: FilterMode) => {
+      setFilterMode(nextFilter);
+      setGridPage(0);
+      if (summary) {
+        void bridge
+          .jumpToEdge(false, nextFilter)
+          .then((v) => setActivePhoto(v))
+          .catch(() => setActivePhoto(null));
       }
     },
-    [activeBurst, bursts]
+    [summary]
   );
 
   const handleSetMark = useCallback(
     async (photoId: string, mark: Mark) => {
-      const res = await bridge.setMark(photoId, mark);
-      applyMutation(res);
+      // Optimistic 0ms UI update on active photo & summary counts
+      if (activePhoto && activePhoto.photo.id === photoId) {
+        const prevMark = activePhoto.state.mark;
+        if (prevMark !== mark) {
+          setActivePhoto((cur) =>
+            cur && cur.photo.id === photoId
+              ? {
+                  ...cur,
+                  state: { ...cur.state, mark },
+                  burstPicksCount:
+                    cur.burstPicksCount +
+                    (mark === "pick" ? 1 : 0) -
+                    (prevMark === "pick" ? 1 : 0),
+                }
+              : cur
+          );
+          setSummary((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pickedCount:
+                    prev.pickedCount +
+                    (mark === "pick" ? 1 : 0) -
+                    (prevMark === "pick" ? 1 : 0),
+                  rejectedCount:
+                    prev.rejectedCount +
+                    (mark === "reject" ? 1 : 0) -
+                    (prevMark === "reject" ? 1 : 0),
+                  canUndo: true,
+                }
+              : prev
+          );
+        }
+      }
       if (mark === "pick") {
         setTourFlags((f) => (f.markedPick ? f : { ...f, markedPick: true }));
       } else if (mark === "reject") {
         setTourFlags((f) => (f.markedReject ? f : { ...f, markedReject: true }));
       }
+
+      const res = await bridge.setMark(photoId, mark);
+      applyMutation(res, false);
     },
-    [applyMutation]
+    [activePhoto, applyMutation]
   );
 
   const handleSetRating = useCallback(
     async (photoId: string, rating: number) => {
+      if (activePhoto && activePhoto.photo.id === photoId) {
+        setActivePhoto((cur) =>
+          cur && cur.photo.id === photoId
+            ? { ...cur, state: { ...cur.state, rating } }
+            : cur
+        );
+      }
       const res = await bridge.setRating(photoId, rating);
-      applyMutation(res);
+      applyMutation(res, false);
     },
-    [applyMutation]
+    [activePhoto, applyMutation]
   );
 
   const handleUndo = useCallback(async () => {
     const res = await bridge.undo();
-    applyMutation(res);
+    applyMutation(res, true);
   }, [applyMutation]);
 
   const handleRedo = useCallback(async () => {
     const res = await bridge.redo();
-    applyMutation(res);
+    applyMutation(res, true);
   }, [applyMutation]);
 
   const handleKeepPicksRejectRest = useCallback(
     async (burstId: string) => {
       const res = await bridge.keepPicksRejectRest(burstId);
-      applyMutation(res);
+      applyMutation(res, false);
       if (res.message) {
         upsertTask({
           id: `msg-${Date.now()}`,
@@ -528,7 +573,7 @@ export default function App() {
   const handleRejectBurst = useCallback(
     async (burstId: string) => {
       const res = await bridge.rejectBurst(burstId);
-      applyMutation(res);
+      applyMutation(res, false);
       setTourFlags((f) => (f.burstCleared ? f : { ...f, burstCleared: true }));
       upsertTask({
         id: `batch-${Date.now()}`,
@@ -542,15 +587,15 @@ export default function App() {
 
   const handleBurstThresholdChange = useCallback(
     (ms: number) => {
-      setSnapshot((prev) => (prev ? { ...prev, burstThresholdMs: ms } : prev));
+      setSummary((prev) => (prev ? { ...prev, burstThresholdMs: ms } : prev));
       window.clearTimeout(clusterTimerRef.current);
       clusterTimerRef.current = window.setTimeout(async () => {
-        const updated = await bridge.reclusterBursts(ms);
-        setSnapshot((prev) => (prev ? { ...prev, bursts: updated } : prev));
+        const nextSum = await bridge.reclusterBursts(ms);
+        applySummary(nextSum, false);
         pulseSaved();
-      }, 60);
+      }, 90);
     },
-    [pulseSaved]
+    [applySummary, pulseSaved]
   );
 
   const handleToggleZoom = useCallback((nx?: number, ny?: number) => {
@@ -566,7 +611,17 @@ export default function App() {
     });
   }, []);
 
-  // Global left-hand keyboard culling engine
+  const handleFocusPointChange = useCallback((nx: number, ny: number) => {
+    setFocusPoint({ nx, ny });
+  }, []);
+  const handleOpenCompare = useCallback(() => handleViewModeChange("compare"), [handleViewModeChange]);
+  const handleOpenContactSheet = useCallback(() => handleViewModeChange("grid"), [handleViewModeChange]);
+  const handleToggleLeftRail = useCallback(() => setShowLeftRail((v) => !v), []);
+  const handleToggleRightPanel = useCallback(() => setShowRightPanel((v) => !v), []);
+  const handleToggleBurstGrouping = useCallback(() => setBurstGrouping((v) => !v), []);
+  const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
+
+  // Global left-hand spatial keyboard engine (WASD / QER / ZXCV)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isEditableTarget(e.target)) return;
@@ -606,19 +661,13 @@ export default function App() {
         void handleRedo();
         return;
       }
-
-      if (mod && key === "s") {
+      if (mod && (key === "s" || key === "e")) {
         e.preventDefault();
-        if (snapshot) handleOpenSettle();
-        return;
-      }
-      if (mod && key === "e") {
-        e.preventDefault();
-        if (snapshot) handleOpenSettle();
+        if (summary) handleOpenSettle();
         return;
       }
 
-      if (!snapshot) return;
+      if (!summary) return;
 
       if (e.key === "?" || (e.shiftKey && key === "/")) {
         e.preventDefault();
@@ -627,7 +676,6 @@ export default function App() {
       }
 
       if (viewMode === "grid") {
-        // Let ContactSheet handle grid navigation/marking when focused, except global view/mode toggles
         if (key === "c" || key === "x" || key === "v") {
           e.preventDefault();
           if (key === "c") handleViewModeChange("single");
@@ -642,73 +690,68 @@ export default function App() {
         case "d":
         case "D":
           e.preventDefault();
-          handleStepPhoto(1);
+          void handleStepPhoto(1);
           break;
         case "ArrowLeft":
         case "a":
         case "A":
           e.preventDefault();
-          handleStepPhoto(-1);
+          void handleStepPhoto(-1);
           break;
         case "ArrowDown":
         case "s":
         case "S":
           e.preventDefault();
-          handleStepBurst(1);
+          void handleStepBurst(1);
           break;
         case "ArrowUp":
         case "w":
         case "W":
           e.preventDefault();
-          handleStepBurst(-1);
+          void handleStepBurst(-1);
           break;
         case "Home":
           e.preventDefault();
-          if (filteredPhotos[0]) setActivePhotoId(filteredPhotos[0].id);
+          void handleJumpEdge(false);
           break;
         case "End":
           e.preventDefault();
-          if (filteredPhotos.length > 0) {
-            setActivePhotoId(filteredPhotos[filteredPhotos.length - 1].id);
-          }
+          void handleJumpEdge(true);
           break;
         case "e":
         case "E":
           if (!activePhoto) break;
           e.preventDefault();
-          if (e.shiftKey && activeBurst) {
-            void (async () => {
-              for (const pid of activeBurst.photoIds) {
-                const res = await bridge.setMark(pid, "pick");
-                applyMutation(res);
-              }
-            })();
+          if (e.shiftKey && activePhoto.burstId) {
+            void bridge
+              .pickBurst(activePhoto.burstId)
+              .then((res) => applyMutation(res, true));
           } else {
-            const cur = states[activePhoto.id]?.mark ?? "";
-            void handleSetMark(activePhoto.id, cur === "pick" ? "" : "pick");
+            const cur = activePhoto.state.mark;
+            void handleSetMark(activePhoto.photo.id, cur === "pick" ? "" : "pick");
           }
           break;
         case "q":
         case "Q":
           if (!activePhoto) break;
           e.preventDefault();
-          if (e.shiftKey && activeBurst) {
-            void handleRejectBurst(activeBurst.id);
+          if (e.shiftKey && activePhoto.burstId) {
+            void handleRejectBurst(activePhoto.burstId);
           } else {
-            const cur = states[activePhoto.id]?.mark ?? "";
-            void handleSetMark(activePhoto.id, cur === "reject" ? "" : "reject");
+            const cur = activePhoto.state.mark;
+            void handleSetMark(activePhoto.photo.id, cur === "reject" ? "" : "reject");
           }
           break;
         case "r":
         case "R":
           if (!activePhoto) break;
           e.preventDefault();
-          void handleSetMark(activePhoto.id, "");
+          void handleSetMark(activePhoto.photo.id, "");
           break;
         case " ":
-          if (!activeBurst) break;
+          if (!activePhoto?.burstId) break;
           e.preventDefault();
-          void handleKeepPicksRejectRest(activeBurst.id);
+          void handleKeepPicksRejectRest(activePhoto.burstId);
           break;
         case "z":
         case "Z":
@@ -723,7 +766,7 @@ export default function App() {
           if (zoomed) {
             setZoomed(false);
           } else {
-            setFilterMode((prev) => (prev === "pick" ? "all" : "pick"));
+            handleFilterChange(filterMode === "pick" ? "all" : "pick");
           }
           break;
         case "x":
@@ -754,7 +797,7 @@ export default function App() {
         case "5":
           if (!activePhoto) break;
           e.preventDefault();
-          void handleSetRating(activePhoto.id, Number(e.key));
+          void handleSetRating(activePhoto.photo.id, Number(e.key));
           break;
       }
     };
@@ -762,10 +805,11 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    activeBurst,
     activePhoto,
     applyMutation,
-    filteredPhotos,
+    filterMode,
+    handleFilterChange,
+    handleJumpEdge,
     handleKeepPicksRejectRest,
     handleOpenSettle,
     handleRedo,
@@ -779,60 +823,60 @@ export default function App() {
     handleViewModeChange,
     settleOpen,
     shortcutsOpen,
-    snapshot,
-    states,
+    summary,
     viewMode,
     zoomed,
   ]);
 
-  const contactItems: ContactSheetItem[] = useMemo(() => {
-    return filteredPhotos.map((p) => {
-      const st = states[p.id] ?? EMPTY_STATE;
-      const b = burstByPhotoId.get(p.id);
-      return {
-        id: p.id,
-        src: imagePool.getUrl(p.id, sessionGen, "thumb"),
-        label: p.baseName,
-        sublabel: `${getBundleLabel(p)} · ${formatTimestampMs(p.meta.timestampMs || p.modTimeMs)}`,
-        mark: st.mark,
-        rating: st.rating,
-        burstBadge: b && b.photoIds.length > 1 ? `×${b.photoIds.length}` : undefined,
-        isActive: p.id === activePhoto?.id,
-      };
-    });
-  }, [activePhoto?.id, burstByPhotoId, filteredPhotos, sessionGen, states]);
+  const comparePhotos = useMemo(() => compareViews.map((v) => v.photo), [compareViews]);
+  const compareStates = useMemo(() => {
+    const map: Record<string, PhotoState> = {};
+    for (const v of compareViews) {
+      map[v.photo.id] = v.state;
+    }
+    return map;
+  }, [compareViews]);
 
-  const burstPicksCount = useMemo(() => {
-    if (!activeBurst) return 0;
-    return activeBurst.photoIds.filter((id) => states[id]?.mark === "pick").length;
-  }, [activeBurst, states]);
+  const contactItems: ContactSheetItem[] = useMemo(() => {
+    if (viewMode !== "grid") return [];
+    return gridWindow.items.map((v) => ({
+      id: v.photo.id,
+      src: imagePool.getUrl(v.photo.id, sessionGen, "thumb"),
+      label: v.photo.baseName,
+      sublabel: `${getBundleLabel(v.photo)} · ${formatTimestampMs(v.photo.meta.timestampMs || v.photo.modTimeMs)}`,
+      mark: v.state.mark,
+      rating: v.state.rating,
+      burstBadge: v.burstCount > 1 ? `×${v.burstCount}` : undefined,
+      isActive: v.photo.id === activePhoto?.photo.id,
+    }));
+  }, [activePhoto?.photo.id, gridWindow.items, sessionGen, viewMode]);
+
+  const totalGridPages = Math.max(1, Math.ceil(gridWindow.total / GRID_PAGE_SIZE));
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-black text-neutral-100">
-      {/* Custom frameless dark title bar (always visible on welcome screen & workspace) */}
       <TitleBar
-        hasFolder={Boolean(snapshot)}
-        folderPath={snapshot?.folderPath ?? ""}
-        isTutorialSample={snapshot?.isTutorialSample}
+        hasFolder={Boolean(summary)}
+        folderPath={summary?.folderPath ?? ""}
+        isTutorialSample={summary?.isTutorialSample}
         saveStatus={saveStatus}
         lastSavedAt={lastSavedAt}
-        totalCount={photos.length}
-        pickedCount={pickedCount}
-        rejectedCount={rejectedCount}
+        totalCount={summary?.totalCount ?? 0}
+        pickedCount={summary?.pickedCount ?? 0}
+        rejectedCount={summary?.rejectedCount ?? 0}
         onOpenFolder={handleOpenFolderDialog}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenShortcuts={handleOpenShortcuts}
         onStartTutorial={startCurrentFolderTutorial}
         onStartSandboxTutorial={() => void startSandboxTutorial()}
       />
 
-      {/* Global BUI StatusIsland */}
       <div className="pointer-events-none fixed bottom-32 left-1/2 z-40 -translate-x-1/2">
         <div className="pointer-events-auto">
           <StatusIsland tasks={tasks} onDismiss={dismissTask} dismissAfter={3200} />
         </div>
       </div>
 
-      {!snapshot ? (
+      {!summary ? (
         <div className="flex min-h-0 flex-1 items-center justify-center bg-black p-6">
           <EmptyState
             recentFolders={recentFolders}
@@ -847,19 +891,19 @@ export default function App() {
       ) : (
         <>
           <TopBar
-            totalCount={photos.length}
-            pickedCount={pickedCount}
-            rejectedCount={rejectedCount}
-            burstCount={bursts.length}
+            totalCount={summary.totalCount}
+            pickedCount={summary.pickedCount}
+            rejectedCount={summary.rejectedCount}
+            burstCount={summary.burstCount}
             viewMode={viewMode}
             filterMode={filterMode}
             burstGrouping={burstGrouping}
-            burstThresholdMs={snapshot.burstThresholdMs}
-            canUndo={snapshot.canUndo}
-            canRedo={snapshot.canRedo}
+            burstThresholdMs={summary.burstThresholdMs}
+            canUndo={summary.canUndo}
+            canRedo={summary.canRedo}
             onViewModeChange={handleViewModeChange}
-            onFilterModeChange={setFilterMode}
-            onToggleBurstGrouping={() => setBurstGrouping((v) => !v)}
+            onFilterModeChange={handleFilterChange}
+            onToggleBurstGrouping={handleToggleBurstGrouping}
             onBurstThresholdChange={handleBurstThresholdChange}
             onUndo={() => void handleUndo()}
             onRedo={() => void handleRedo()}
@@ -869,14 +913,11 @@ export default function App() {
           <div className="flex min-h-0 flex-1 overflow-hidden">
             {showLeftRail && viewMode !== "grid" && (
               <BurstRail
-                bursts={bursts}
-                photosById={photosById}
-                states={states}
-                activeBurstId={activeBurst?.id ?? ""}
+                totalBursts={summary.burstCount}
+                activeBurstIndex={activePhoto?.burstIndex ?? 0}
                 sessionGen={sessionGen}
-                onSelectBurst={(b) => {
-                  if (b.photoIds[0]) setActivePhotoId(b.photoIds[0]);
-                }}
+                dataVersion={dataVersion}
+                onSelectBurstIndex={(bi) => void handleSelectBurstIndex(bi)}
               />
             )}
 
@@ -884,20 +925,20 @@ export default function App() {
               <div className="relative min-h-0 flex-1 overflow-hidden">
                 {viewMode === "single" && (
                   <PhotoCanvas
-                    photo={activePhoto}
-                    state={activePhoto ? states[activePhoto.id] ?? EMPTY_STATE : EMPTY_STATE}
+                    photo={activePhoto?.photo}
+                    state={activePhoto?.state ?? EMPTY_STATE}
                     sessionGen={sessionGen}
                     zoomed={zoomed}
                     focusPoint={focusPoint}
                     showLeftRail={showLeftRail}
                     showRightPanel={showRightPanel}
                     onToggleZoom={handleToggleZoom}
-                    onFocusPointChange={(nx, ny) => setFocusPoint({ nx, ny })}
-                    onOpenCompare={() => handleViewModeChange("compare")}
-                    onOpenContactSheet={() => handleViewModeChange("grid")}
-                    onToggleLeftRail={() => setShowLeftRail((v) => !v)}
-                    onToggleRightPanel={() => setShowRightPanel((v) => !v)}
-                    onStepPhoto={handleStepPhoto}
+                    onFocusPointChange={handleFocusPointChange}
+                    onOpenCompare={handleOpenCompare}
+                    onOpenContactSheet={handleOpenContactSheet}
+                    onToggleLeftRail={handleToggleLeftRail}
+                    onToggleRightPanel={handleToggleRightPanel}
+                    onStepPhoto={(d) => void handleStepPhoto(d)}
                     onSetMark={(pid, m) => void handleSetMark(pid, m)}
                   />
                 )}
@@ -905,10 +946,10 @@ export default function App() {
                 {viewMode === "compare" && (
                   <CompareView
                     photos={comparePhotos}
-                    states={states}
+                    states={compareStates}
                     sessionGen={sessionGen}
-                    activePhotoId={activePhoto?.id ?? ""}
-                    onSelectPhoto={setActivePhotoId}
+                    activePhotoId={activePhoto?.photo.id ?? ""}
+                    onSelectPhoto={(pid) => void handleSelectPhotoId(pid)}
                     onSetMark={(pid, m) => void handleSetMark(pid, m)}
                     onExitCompare={() => setViewMode("single")}
                   />
@@ -916,41 +957,67 @@ export default function App() {
 
                 {viewMode === "grid" && (
                   <div className="relative h-full w-full overflow-y-auto bg-[#080808] p-4">
-                    <div className="mb-3 flex items-center justify-between">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                       <div className="text-xs text-neutral-400">
-                        接触印相网格 · WASD/方向键移动 · E 入选 · Q 淘汰 · R 清除 · Enter 进大图
+                        接触印相网格 · 第 {gridPage + 1} / {totalGridPages} 页（共 {gridWindow.total.toLocaleString()} 张） · WASD/方向键移动 · E 入选 · Q 淘汰 · Enter 进大图
                       </div>
-                      <UndoButton
-                        label="清空全部标记"
-                        doneLabel="已清空"
-                        undoLabel="撤销清空"
-                        icon={Trash2}
-                        duration={4500}
-                        onAction={() => {
-                          void (async () => {
-                            const res = await bridge.clearAllMarks();
-                            applyMutation(res);
-                          })();
-                        }}
-                        onUndo={() => void handleUndo()}
-                        className="h-8 text-xs"
-                      />
+                      <div className="flex items-center gap-2">
+                        {totalGridPages > 1 && (
+                          <div className="flex items-center gap-1 rounded-lg border border-white/[0.12] bg-white/[0.04] px-1 py-0.5 text-xs">
+                            <button
+                              type="button"
+                              disabled={gridPage === 0}
+                              onClick={() => setGridPage((p) => Math.max(0, p - 1))}
+                              className="rounded p-1 text-neutral-300 hover:bg-white/[0.08] disabled:opacity-30"
+                            >
+                              <ChevronLeft className="size-3.5" />
+                            </button>
+                            <span className="home-mono px-1.5 text-[11px] text-neutral-200">
+                              {gridPage + 1}/{totalGridPages}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={gridPage + 1 >= totalGridPages}
+                              onClick={() => setGridPage((p) => Math.min(totalGridPages - 1, p + 1))}
+                              className="rounded p-1 text-neutral-300 hover:bg-white/[0.08] disabled:opacity-30"
+                            >
+                              <ChevronRight className="size-3.5" />
+                            </button>
+                          </div>
+                        )}
+                        <UndoButton
+                          label="清空全部标记"
+                          doneLabel="已清空"
+                          undoLabel="撤销清空"
+                          icon={Trash2}
+                          duration={4500}
+                          onAction={() => {
+                            void (async () => {
+                              const res = await bridge.clearAllMarks();
+                              applyMutation(res, true);
+                            })();
+                          }}
+                          onUndo={() => void handleUndo()}
+                          className="h-8 text-xs"
+                        />
+                      </div>
                     </div>
                     <ContactSheet
                       items={contactItems}
                       perStrip={6}
-                      title={snapshot.folderPath.split(/[\\/]/).filter(Boolean).pop() ?? "CONTACT"}
-                      subtitle={`${filteredPhotos.length} 张 · 入选 ${pickedCount}`}
-                      onSelect={setActivePhotoId}
+                      firstFrame={gridPage * GRID_PAGE_SIZE + 1}
+                      title={summary.folderPath.split(/[\\/]/).filter(Boolean).pop() ?? "CONTACT"}
+                      subtitle={`本页 ${contactItems.length} 张 · 入选 ${summary.pickedCount.toLocaleString()}`}
+                      onSelect={(id) => void handleSelectPhotoId(id)}
                       onMark={(id, mark) => void handleSetMark(id, mark)}
                       onOpenPhoto={(id) => {
-                        setActivePhotoId(id);
+                        void handleSelectPhotoId(id);
                         setViewMode("single");
                       }}
                       onClearMarks={() => {
                         void (async () => {
                           const res = await bridge.clearAllMarks();
-                          applyMutation(res);
+                          applyMutation(res, true);
                         })();
                       }}
                       onExport={handleOpenSettle}
@@ -961,24 +1028,37 @@ export default function App() {
 
               {viewMode !== "grid" && (
                 <BurstTimeline
-                  photos={timelinePhotos}
-                  states={states}
-                  activePhotoId={activePhoto?.id ?? ""}
-                  activeBurst={activeBurst}
+                  totalCount={
+                    burstGrouping && filterMode === "all" && activePhoto
+                      ? activePhoto.burstCount
+                      : activePhoto?.filteredTotal ?? summary.totalCount
+                  }
+                  activePhotoId={activePhoto?.photo.id ?? ""}
+                  activeIndex={
+                    burstGrouping && filterMode === "all"
+                      ? activePhoto?.index ?? 0
+                      : activePhoto?.filteredIndex ?? 0
+                  }
+                  activeBurstId={activePhoto?.burstId ?? ""}
+                  activeBurstIndex={activePhoto?.burstIndex ?? 0}
+                  activeBurstDurationMs={activePhoto?.burstDurationMs ?? 0}
                   burstMode={burstGrouping && filterMode === "all"}
+                  filterMode={filterMode}
                   sessionGen={sessionGen}
-                  onSelectPhoto={setActivePhotoId}
-                  onStepPhoto={handleStepPhoto}
+                  dataVersion={dataVersion}
+                  onSelectPhotoId={(id) => void handleSelectPhotoId(id)}
+                  onStepPhoto={(d) => void handleStepPhoto(d)}
                 />
               )}
             </div>
 
             {showRightPanel && viewMode !== "grid" && (
               <ExifInspector
-                photo={activePhoto}
-                state={activePhoto ? states[activePhoto.id] ?? EMPTY_STATE : EMPTY_STATE}
-                activeBurst={activeBurst}
-                burstPicksCount={burstPicksCount}
+                photo={activePhoto?.photo}
+                state={activePhoto?.state ?? EMPTY_STATE}
+                burstId={activePhoto?.burstId ?? ""}
+                burstCount={activePhoto?.burstCount ?? 0}
+                burstPicksCount={activePhoto?.burstPicksCount ?? 0}
                 onSetMark={(pid, m) => void handleSetMark(pid, m)}
                 onSetRating={(pid, r) => void handleSetRating(pid, r)}
                 onKeepPicksRejectRest={(bid) => void handleKeepPicksRejectRest(bid)}
@@ -995,12 +1075,12 @@ export default function App() {
         onSkip={skipWelcome}
       />
 
-      {snapshot && (
+      {summary && (
         <OnboardingTour
           open={tourOpen}
           stepIndex={tourStep}
           flags={tourFlags}
-          isTutorialSample={snapshot.isTutorialSample}
+          isTutorialSample={summary.isTutorialSample}
           onStepChange={(idx) => {
             const clamped = Math.max(0, Math.min(TOUR_LESSONS.length - 1, idx));
             if (clamped === 0) {
@@ -1020,7 +1100,7 @@ export default function App() {
           }}
           onExit={() => setTourOpen(false)}
           onRestart={() => {
-            if (snapshot.isTutorialSample) {
+            if (summary.isTutorialSample) {
               void startSandboxTutorial();
             } else {
               startCurrentFolderTutorial();
@@ -1041,15 +1121,15 @@ export default function App() {
         trigger={null}
       />
 
-      {snapshot && (
+      {summary && (
         <SettlementModal
           open={settleOpen}
           onOpenChange={setSettleOpen}
-          folderPath={snapshot.folderPath}
+          folderPath={summary.folderPath}
           onSettled={(res: SettleResult) => {
             upsertTask({
               id: "settle-op",
-              label: `结算完成 · 写入 ${res.filesWritten} 个文件`,
+              label: `导出完成 · 写入 ${res.filesWritten} 个文件`,
               detail: res.outputDir,
               status: "done",
               action: {

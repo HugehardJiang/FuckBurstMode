@@ -9,7 +9,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { SaveStatus, type SaveStatusState } from "@/components/bui/save-status";
 import { bridge } from "@/lib/bridge";
@@ -30,7 +30,7 @@ interface TitleBarProps {
   onStartSandboxTutorial: () => void;
 }
 
-export function TitleBar({
+export const TitleBar = memo(function TitleBar({
   hasFolder,
   folderPath = "",
   isTutorialSample = false,
@@ -244,4 +244,4 @@ export function TitleBar({
       </div>
     </div>
   );
-}
+});

@@ -272,7 +272,7 @@ export function SlideToConfirm({
 
   return (
     <div
-      className={cn("relative w-full max-w-sm select-none", className)}
+      className={cn("relative mx-auto w-full max-w-sm select-none", className)}
       data-phase={phase}
     >
       <motion.div

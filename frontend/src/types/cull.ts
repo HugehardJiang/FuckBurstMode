@@ -69,25 +69,72 @@ export interface RecentFolder {
   photoCount: number;
 }
 
-export interface FolderSnapshot {
+export interface PhotoView {
+  photo: LogicalPhoto;
+  state: PhotoState;
+  index: number;
+  filteredIndex: number;
+  filteredTotal: number;
+  burstId: string;
+  burstIndex: number;
+  burstCount: number;
+  burstPicksCount: number;
+  burstDurationMs: number;
+  neighborIds?: string[];
+}
+
+export interface FolderSummary {
   folderPath: string;
   sessionGen: number;
-  photos: LogicalPhoto[];
-  bursts: BurstGroup[];
-  states: Record<string, PhotoState>;
+  dataVersion: number;
+  totalCount: number;
+  burstCount: number;
+  pickedCount: number;
+  rejectedCount: number;
   burstThresholdMs: number;
-  lastPhotoId: string;
+  activePhoto?: PhotoView;
   canUndo: boolean;
   canRedo: boolean;
   metaComplete: boolean;
   isTutorialSample?: boolean;
 }
 
+export interface BurstSummary {
+  id: string;
+  index: number;
+  photoCount: number;
+  coverPhotoId: string;
+  coverBaseName: string;
+  firstPhotoId: string;
+  startTimeMs: number;
+  durationMs: number;
+  pickCount: number;
+  rejectCount: number;
+}
+
+export interface BurstWindowResult {
+  offset: number;
+  total: number;
+  dataVersion: number;
+  items: BurstSummary[];
+}
+
+export interface PhotoWindowResult {
+  offset: number;
+  total: number;
+  dataVersion: number;
+  items: PhotoView[];
+}
+
 export interface MutationResult {
-  states: Record<string, PhotoState>;
+  changed?: Record<string, PhotoState>;
+  fullReset?: boolean;
+  pickedCount: number;
+  rejectedCount: number;
+  dataVersion: number;
   canUndo: boolean;
   canRedo: boolean;
-  nextPhotoId?: string;
+  nextPhoto?: PhotoView;
   affectedCount: number;
   message?: string;
 }

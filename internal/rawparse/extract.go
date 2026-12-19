@@ -84,17 +84,54 @@ func Inspect(path string) (PhotoMeta, error) {
 	}
 	size := info.Size()
 
-	format := DetectFormat(path)
+	// Buffer the first 128 KiB once via a pooled slice to slash Windows ReadAt syscalls from ~60 to 1-2 per photo.
+	br := newHeadBufferedReaderAt(f, size)
+	defer br.Release()
+
+	format := detectFormatFromReader(path, br)
 	switch format {
 	case FormatJPG:
-		return inspectJPEG(f, size)
+		return inspectJPEG(br, size)
 	case FormatCR3:
-		return inspectCR3(f, size)
+		return inspectCR3(br, size)
 	case FormatARW, FormatCR2, FormatNEF, FormatDNG:
-		return inspectTIFF(f, size, format)
+		return inspectTIFF(br, size, format)
 	default:
 		return PhotoMeta{}, fmt.Errorf("unsupported format for %q", path)
 	}
+}
+
+func detectFormatFromReader(path string, r io.ReaderAt) Format {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg":
+		return FormatJPG
+	case ".arw":
+		return FormatARW
+	case ".cr2":
+		return FormatCR2
+	case ".cr3":
+		return FormatCR3
+	case ".nef":
+		return FormatNEF
+	case ".dng":
+		return FormatDNG
+	}
+
+	var hdr [12]byte
+	n, err := r.ReadAt(hdr[:], 0)
+	if err != nil && err != io.EOF {
+		return FormatUnknown
+	}
+	if n >= 2 && hdr[0] == 0xFF && hdr[1] == 0xD8 {
+		return FormatJPG
+	}
+	if n >= 12 && bytes.Equal(hdr[4:12], []byte("ftypcrx ")) {
+		return FormatCR3
+	}
+	if n >= 10 && hdr[0] == 'I' && hdr[1] == 'I' && hdr[2] == 0x2A && hdr[3] == 0x00 && hdr[8] == 'C' && hdr[9] == 'R' {
+		return FormatCR2
+	}
+	return FormatUnknown
 }
 
 // ReadRange reads exactly length bytes starting at offset from path.

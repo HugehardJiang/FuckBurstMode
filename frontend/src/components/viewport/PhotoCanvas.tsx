@@ -9,9 +9,9 @@ import {
   X,
   ZoomIn,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type DockTool, Toolbar } from "@/components/bui/toolbar";
-import { formatTimestampMs, getBundleLabel, getRotationStyle } from "@/lib/format";
+import { formatTimestampMs, getBundleLabel } from "@/lib/format";
 import { imagePool } from "@/lib/imagePool";
 import { cn } from "@/lib/utils";
 import type { LogicalPhoto, Mark, PhotoState } from "@/types/cull";
@@ -34,7 +34,31 @@ interface PhotoCanvasProps {
   onSetMark: (photoId: string, mark: Mark) => void;
 }
 
-export function PhotoCanvas({
+interface DrawRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function getRotationRadians(orientation: number, needsCssRotation: boolean): {
+  rad: number;
+  swaps: boolean;
+} {
+  if (!needsCssRotation) return { rad: 0, swaps: false };
+  switch (orientation) {
+    case 3:
+      return { rad: Math.PI, swaps: false };
+    case 6:
+      return { rad: Math.PI / 2, swaps: true };
+    case 8:
+      return { rad: -Math.PI / 2, swaps: true };
+    default:
+      return { rad: 0, swaps: false };
+  }
+}
+
+export const PhotoCanvas = memo(function PhotoCanvas({
   photo,
   state,
   sessionGen,
@@ -52,8 +76,18 @@ export function PhotoCanvas({
   onSetMark,
 }: PhotoCanvasProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
-  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawRectRef = useRef<DrawRect>({ x: 0, y: 0, w: 0, h: 0 });
+  const activeBitmapRef = useRef<ImageBitmap | null>(null);
+  const rafRef = useRef<number>(0);
+  const focusRef = useRef(focusPoint);
+  focusRef.current = focusPoint;
+
+  const [zoomReadout, setZoomReadout] = useState(1);
+
+  const previewUrl = photo ? imagePool.getUrl(photo.id, sessionGen, "preview") : "";
+  const thumbUrl = photo ? imagePool.getUrl(photo.id, sessionGen, "thumb") : "";
+
   const dragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -63,17 +97,151 @@ export function PhotoCanvas({
     startNy: number;
   }>({ active: false, moved: false, startX: 0, startY: 0, startNx: 0.5, startNy: 0.5 });
 
-  const url = photo ? imagePool.getUrl(photo.id, sessionGen, "preview") : "";
+  const renderFrame = useCallback(() => {
+    const canvas = canvasRef.current;
+    const stage = stageRef.current;
+    if (!canvas || !stage || !photo) return;
 
-  // Compute true 1:1 scale relative to rendered image box when zoomed.
-  const zoomScale = useMemo(() => {
-    if (!zoomed) return 1;
-    const imgEl = imgRef.current;
-    if (imgEl && imgEl.clientWidth > 0 && naturalSize.w > 0) {
-      return Math.min(6, Math.max(2.2, naturalSize.w / imgEl.clientWidth));
+    const bmp = activeBitmapRef.current;
+    const cssW = stage.clientWidth;
+    const cssH = stage.clientHeight;
+    if (cssW <= 0 || cssH <= 0) return;
+
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
-    return 2.6;
-  }, [zoomed, naturalSize.w, photo?.id]);
+
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    if (!bmp) return;
+
+    const { rad, swaps } = getRotationRadians(photo.meta.orientation, photo.meta.needsCssRotation);
+    const dispW = swaps ? bmp.height : bmp.width;
+    const dispH = swaps ? bmp.width : bmp.height;
+    const fitScale = Math.min(cssW / dispW, cssH / dispH);
+    const fitW = dispW * fitScale;
+    const fitH = dispH * fitScale;
+    const fitX = (cssW - fitW) * 0.5;
+    const fitY = (cssH - fitH) * 0.5;
+    drawRectRef.current = { x: fitX, y: fitY, w: fitW, h: fitH };
+
+    const effScale = zoomed ? Math.max(fitScale * 2.2, Math.min(6 * fitScale, 1)) : fitScale;
+    if (zoomed) {
+      const ratio = effScale / Math.max(fitScale, 0.0001);
+      setZoomReadout((prev) => (Math.abs(prev - ratio) > 0.05 ? ratio : prev));
+    }
+
+    const drawW = dispW * effScale;
+    const drawH = dispH * effScale;
+
+    let originX = cssW * 0.5;
+    let originY = cssH * 0.5;
+    if (zoomed) {
+      const fp = focusRef.current;
+      originX = cssW * 0.5 + (0.5 - fp.nx) * drawW;
+      originY = cssH * 0.5 + (0.5 - fp.ny) * drawH;
+      // Clamp slightly so image stays inside view when panning to edges
+      const maxShiftX = Math.max(0, (drawW - cssW) * 0.5);
+      const maxShiftY = Math.max(0, (drawH - cssH) * 0.5);
+      originX = Math.min(cssW * 0.5 + maxShiftX, Math.max(cssW * 0.5 - maxShiftX, originX));
+      originY = Math.min(cssH * 0.5 + maxShiftY, Math.max(cssH * 0.5 - maxShiftY, originY));
+    }
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = zoomed ? "medium" : "high";
+    ctx.globalAlpha = state.mark === "reject" ? 0.58 : 1.0;
+    ctx.translate(originX, originY);
+    if (rad !== 0) ctx.rotate(rad);
+    ctx.drawImage(
+      bmp,
+      -(bmp.width * effScale) * 0.5,
+      -(bmp.height * effScale) * 0.5,
+      bmp.width * effScale,
+      bmp.height * effScale
+    );
+    ctx.restore();
+  }, [photo, state.mark, zoomed]);
+
+  const scheduleRender = useCallback(() => {
+    if (rafRef.current) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = 0;
+      renderFrame();
+    });
+  }, [renderFrame]);
+
+  // Synchronous hit-path + zero-flicker thumbnail fallback + high-priority async upgrade
+  useEffect(() => {
+    if (!photo) {
+      activeBitmapRef.current = null;
+      return;
+    }
+
+    imagePool.setPinned([previewUrl, thumbUrl]);
+    let cancelled = false;
+
+    const cachedPreview = imagePool.getBitmap(previewUrl);
+    if (cachedPreview) {
+      activeBitmapRef.current = cachedPreview;
+      renderFrame();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Immediate thumbnail fallback while high-res preview loads (zero black flash)
+    const cachedThumb = imagePool.getBitmap(thumbUrl);
+    if (cachedThumb) {
+      activeBitmapRef.current = cachedThumb;
+      renderFrame();
+    } else {
+      void imagePool.acquire(thumbUrl, "thumb", "high").then((tb) => {
+        if (cancelled || !tb || imagePool.getBitmap(previewUrl)) return;
+        activeBitmapRef.current = tb;
+        scheduleRender();
+      });
+    }
+
+    void imagePool.acquire(previewUrl, "preview", "high").then((pb) => {
+      if (cancelled || !pb) return;
+      activeBitmapRef.current = pb;
+      scheduleRender();
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [photo, previewUrl, thumbUrl, renderFrame, scheduleRender]);
+
+  // Re-render when mark opacity, zoom, or focus point changes
+  useEffect(() => {
+    scheduleRender();
+  }, [focusPoint, state.mark, zoomed, scheduleRender]);
+
+  // Observe stage resize for crisp HiDPI redraw
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => scheduleRender());
+    ro.observe(stage);
+    return () => {
+      ro.disconnect();
+      if (rafRef.current) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+      }
+    };
+  }, [scheduleRender]);
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -84,11 +252,11 @@ export function PhotoCanvas({
         moved: false,
         startX: e.clientX,
         startY: e.clientY,
-        startNx: focusPoint.nx,
-        startNy: focusPoint.ny,
+        startNx: focusRef.current.nx,
+        startNy: focusRef.current.ny,
       };
     },
-    [focusPoint.nx, focusPoint.ny, zoomed]
+    [zoomed]
   );
 
   const handlePointerMove = useCallback(
@@ -99,21 +267,23 @@ export function PhotoCanvas({
       if (Math.hypot(dxPx, dyPx) > 3) {
         dragRef.current.moved = true;
       }
-      const rect = stageRef.current.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const dx = dxPx / (rect.width * zoomScale);
-      const dy = dyPx / (rect.height * zoomScale);
-      onFocusPointChange(
-        Math.min(1, Math.max(0, dragRef.current.startNx - dx)),
-        Math.min(1, Math.max(0, dragRef.current.startNy - dy))
-      );
+      const rect = drawRectRef.current;
+      const scale = Math.max(2, zoomReadout);
+      const denomW = Math.max(1, (rect.w || stageRef.current.clientWidth) * scale);
+      const denomH = Math.max(1, (rect.h || stageRef.current.clientHeight) * scale);
+      const nextNx = Math.min(1, Math.max(0, dragRef.current.startNx - dxPx / denomW));
+      const nextNy = Math.min(1, Math.max(0, dragRef.current.startNy - dyPx / denomH));
+      focusRef.current = { nx: nextNx, ny: nextNy };
+      scheduleRender();
     },
-    [onFocusPointChange, zoomScale]
+    [scheduleRender, zoomReadout]
   );
 
   const handlePointerUp = useCallback(() => {
+    if (!dragRef.current.active) return;
     dragRef.current.active = false;
-  }, []);
+    onFocusPointChange(focusRef.current.nx, focusRef.current.ny);
+  }, [onFocusPointChange]);
 
   const handleStageClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -125,17 +295,15 @@ export function PhotoCanvas({
         onToggleZoom();
         return;
       }
-      const imgEl = imgRef.current;
-      if (imgEl) {
-        const rect = imgEl.getBoundingClientRect();
-        if (
-          e.clientX >= rect.left &&
-          e.clientX <= rect.right &&
-          e.clientY >= rect.top &&
-          e.clientY <= rect.bottom
-        ) {
-          const nx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-          const ny = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+      const stage = stageRef.current;
+      if (stage) {
+        const sr = stage.getBoundingClientRect();
+        const dr = drawRectRef.current;
+        const lx = e.clientX - sr.left;
+        const ly = e.clientY - sr.top;
+        if (dr.w > 0 && dr.h > 0 && lx >= dr.x && lx <= dr.x + dr.w && ly >= dr.y && ly <= dr.y + dr.h) {
+          const nx = Math.min(1, Math.max(0, (lx - dr.x) / dr.w));
+          const ny = Math.min(1, Math.max(0, (ly - dr.y) / dr.h));
           onToggleZoom(nx, ny);
           return;
         }
@@ -227,11 +395,6 @@ export function PhotoCanvas({
     );
   }
 
-  const rotStyle = getRotationStyle(photo.meta.orientation, photo.meta.needsCssRotation);
-  const transformValue = zoomed
-    ? `${rotStyle.transform ?? ""} scale(${zoomScale})`.trim()
-    : rotStyle.transform;
-
   return (
     <Toolbar
       ariaLabel="看图工具坞"
@@ -256,27 +419,7 @@ export function PhotoCanvas({
           zoomed ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"
         )}
       >
-        <img
-          ref={imgRef}
-          key={photo.id}
-          src={url}
-          alt={photo.baseName}
-          draggable={false}
-          onLoad={(e) => {
-            const el = e.currentTarget;
-            if (el.naturalWidth > 0) {
-              setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
-            }
-          }}
-          className={cn(
-            "max-h-full max-w-full object-contain will-change-transform",
-            state.mark === "reject" && "opacity-60"
-          )}
-          style={{
-            transformOrigin: `${focusPoint.nx * 100}% ${focusPoint.ny * 100}%`,
-            transform: transformValue,
-          }}
-        />
+        <canvas ref={canvasRef} className="block h-full w-full" />
 
         {/* Top-left file & bundle HUD */}
         <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
@@ -291,7 +434,7 @@ export function PhotoCanvas({
           </span>
           {zoomed && (
             <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/20 px-2 py-1 text-[11px] font-medium text-amber-200 backdrop-blur-md">
-              <Lock className="size-3" /> 1:1 焦点已锁定 ({zoomScale.toFixed(1)}×)
+              <Lock className="size-3" /> 1:1 焦点已锁定 ({zoomReadout.toFixed(1)}×)
             </span>
           )}
         </div>
@@ -331,4 +474,4 @@ export function PhotoCanvas({
       </div>
     </Toolbar>
   );
-}
+});

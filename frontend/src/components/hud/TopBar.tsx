@@ -11,7 +11,7 @@ import {
   Sparkles,
   Undo2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/bui/button";
 import { DetentDial } from "@/components/bui/detent-dial";
 import { SmoothTab, type SmoothTabItem } from "@/components/bui/smooth-tab";
@@ -60,7 +60,7 @@ const FILTER_LABEL: Record<FilterMode, string> = {
   reject: "淘汰",
 };
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   totalCount,
   pickedCount,
   rejectedCount,
@@ -275,13 +275,13 @@ export function TopBar({
           size="sm"
           data-tour="settle-btn"
           onClick={onOpenSettle}
-          title="结算导出 (Ctrl+S)"
+          title="导出选片 (Ctrl+S)"
           className="h-8 shrink-0 gap-1.5 bg-emerald-500 px-3 text-xs font-semibold text-black hover:bg-emerald-400 whitespace-nowrap"
         >
           <CheckCircle2 className="size-3.5 shrink-0" />
-          <span>结算导出</span>
+          <span>导出选片</span>
         </Button>
       </div>
     </header>
   );
-}
+});
