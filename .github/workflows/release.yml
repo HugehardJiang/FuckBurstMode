@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os-label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os-label: windows-amd64
+            runner: windows-latest
+            platform: windows/amd64
+            tags: ""
+          - os-label: macos-universal
+            runner: macos-latest
+            platform: darwin/universal
+            tags: ""
+          - os-label: linux-amd64
+            runner: ubuntu-22.04
+            platform: linux/amd64
+            tags: webkit2_41
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Linux WebKit dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Install Wails CLI v2
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.3
+
+      - name: Build application
+        shell: bash
+        run: |
+          TAG_FLAG=""
+          if [ -n "${{ matrix.tags }}" ]; then
+            TAG_FLAG="-tags ${{ matrix.tags }}"
+          fi
+          wails build -platform "${{ matrix.platform }}" $TAG_FLAG
+
+      - name: Package artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item "build/bin/FuckBurstMode.exe" "dist-release/FuckBurstMode-$ver-windows-amd64.exe"
+          Compress-Archive -Path "build/bin/FuckBurstMode.exe", "README.md", "LICENSE" -DestinationPath "dist-release/FuckBurstMode-$ver-windows-amd64.zip" -Force
+
+      - name: Package artifacts (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          VER="${{ github.ref_name }}"
+          mkdir -p dist-release
+          ditto -c -k --sequesterRsrc --keepParent "build/bin/FuckBurstMode.app" "dist-release/FuckBurstMode-${VER}-macos-universal.zip"
+
+      - name: Package artifacts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          VER="${{ github.ref_name }}"
+          mkdir -p dist-release/pkg
+          cp build/bin/FuckBurstMode README.md LICENSE dist-release/pkg/
+          tar -czf "dist-release/FuckBurstMode-${VER}-linux-amd64.tar.gz" -C dist-release/pkg .
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os-label }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

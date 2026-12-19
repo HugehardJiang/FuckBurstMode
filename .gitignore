@@ -1,0 +1,23 @@
+# Dependencies
+frontend/node_modules/
+
+# Build outputs
+frontend/dist/*
+!frontend/dist/.gitkeep
+frontend/wailsjs/
+frontend/package.json.md5
+build/bin/
+dist-release/
+
+# Go binaries / Windows resource artifacts
+*.exe
+*.syso
+*.test
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/*
+!.vscode/extensions.json

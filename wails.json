@@ -1,0 +1,19 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "FuckBurstMode",
+  "outputfilename": "FuckBurstMode",
+  "frontend:install": "npm install",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": {
+    "name": "FuckBurstMode"
+  },
+  "info": {
+    "companyName": "FuckBurstMode",
+    "productName": "FuckBurstMode",
+    "productVersion": "0.2.0",
+    "fileDescription": "极速连拍选片器",
+    "copyright": "Copyright © 2026 FuckBurstMode"
+  }
+}
